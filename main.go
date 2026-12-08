@@ -56,6 +56,7 @@ Usage:
       --auth             require an API key (keys in ~/.config/gleipnir/keys)
       --listen ADDR      where to serve (default 127.0.0.1:47100; 0.0.0.0:47100 to expose)
       --model TAG        Ollama model to serve (default: best fit for this machine)
+  gleip chat [model]     chat with your local model (no coding tools); default: the one from setup
   gleip --update         update gleip, OpenCode and Ollama
   gleip --help           show this help
 
@@ -83,6 +84,14 @@ func main() {
 			os.Exit(1)
 		}
 		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "chat" {
+		model, err := chatModel(os.Args[2:])
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "gleip chat:", err)
+			os.Exit(1)
+		}
+		os.Exit(run("ollama", "run", model))
 	}
 	if len(os.Args) > 1 && (os.Args[1] == "--help" || os.Args[1] == "-h" || os.Args[1] == "help") {
 		fmt.Print(banner + help)
@@ -306,6 +315,24 @@ func updateOllama() {
 	} else if _, err := exec.LookPath("ollama"); err == nil && runtime.GOOS == "linux" {
 		run("sh", "-c", ollamaInstall())
 	}
+}
+
+// chatModel: the model named on the command line, else the local model chosen in gleip setup.
+func chatModel(args []string) (string, error) {
+	if len(args) > 0 {
+		return args[0], nil
+	}
+	path, err := configPath()
+	if err != nil {
+		return "", err
+	}
+	var cfg struct{ Model string }
+	b, _ := os.ReadFile(path)
+	json.Unmarshal(b, &cfg)
+	if m, ok := strings.CutPrefix(cfg.Model, "ollama/"); ok {
+		return m, nil
+	}
+	return "", errors.New("no local model set up; run `gleip setup` and pick 2, or name one: gleip chat qwen3:8b")
 }
 
 func ask(prompt string) string {

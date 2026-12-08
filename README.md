@@ -29,6 +29,7 @@ The installer checks the download against the release checksums, installs `gleip
 ```sh
 gleip setup   # choose which model to use (once)
 gleip         # start coding in the current directory
+gleip chat    # just talk to your local model, no coding tools
 gleip --help  # all commands
 ```
 
@@ -49,6 +50,10 @@ gleip --help  # all commands
 - then set the key in your shell profile: `export GLEIPNIR_API_KEY=glp_...`. If the server has no auth, set it to any value.
 
 Settings are written to `~/.config/opencode/opencode.json`. An existing config is merged, not replaced, and backed up to `opencode.json.bak` first.
+
+## Chatting: `gleip chat`
+
+For questions that aren't about code, `gleip chat` talks to your local model directly through `ollama run`. It skips OpenCode's tools and system prompt, so replies come faster and the whole context goes to the conversation. It uses the model you picked in `gleip setup` (option 2); `gleip chat qwen3:8b` uses another. Type `/bye` to leave.
 
 ## Serving a model: `gleip fenrir`
 

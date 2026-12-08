@@ -122,3 +122,23 @@ func TestWriteConfigMerges(t *testing.T) {
 		t.Errorf("fresh config missing safe permissions: %s", b)
 	}
 }
+
+func TestChatModel(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if _, err := chatModel(nil); err == nil {
+		t.Error("no config: want error")
+	}
+	path := filepath.Join(home, ".config", "opencode", "opencode.json")
+	os.WriteFile(path, []byte(`{"model":"gleipnir/remote"}`), 0o600)
+	if _, err := chatModel(nil); err == nil {
+		t.Error("non-local model: want error")
+	}
+	os.WriteFile(path, []byte(`{"model":"ollama/gpt-oss:20b"}`), 0o600)
+	if m, _ := chatModel(nil); m != "gpt-oss:20b" {
+		t.Errorf("got %q, want gpt-oss:20b", m)
+	}
+	if m, _ := chatModel([]string{"qwen3:8b"}); m != "qwen3:8b" {
+		t.Errorf("arg: got %q, want qwen3:8b", m)
+	}
+}
