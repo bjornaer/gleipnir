@@ -22,7 +22,7 @@ Windows (PowerShell):
 irm https://github.com/bjornaer/gleipnir/releases/latest/download/install.ps1 | iex
 ```
 
-The installer checks the download against the release checksums, installs `gleip` and a pinned OpenCode into `~/.opencode/bin`, and prints the help. Open a new terminal afterwards so `gleip` is on your PATH.
+The installer checks the download against the release checksums, installs `gleip` and a pinned OpenCode into `~/.opencode/bin`, and prints the help. If VS Code is installed, it also adds the [OpenCode extension](https://marketplace.visualstudio.com/items?itemName=sst-dev.opencode), which uses the model you pick in `gleip setup`. Open a new terminal afterwards so `gleip` is on your PATH.
 
 ## Quick start
 
@@ -33,6 +33,14 @@ gleip chat    # just talk to your local model, no coding tools
 gleip --help  # all commands
 ```
 
+## In VS Code
+
+The installer adds OpenCode's extension, which runs the same agent with the model from `gleip setup`. It's labelled **opencode**, not gleip:
+- **Open it:** `Cmd+Esc` (Mac) / `Ctrl+Esc` (Linux), the opencode button at the top right of an editor, or "Open opencode" in the command palette. On Windows `Ctrl+Esc` opens the Start menu, so use the button.
+- **Point it at code:** `Cmd+Option+K` / `Ctrl+Alt+K` inserts the current file and selection, like `@main.go#37-42`.
+
+It opens as a terminal split beside your code, not a chat sidebar.
+
 ## Choosing a model: `gleip setup`
 
 `gleip setup` offers three options:
@@ -42,7 +50,7 @@ gleip --help  # all commands
 - **API keys:** Anthropic, OpenAI, OpenRouter, DeepSeek and others.
 - **Claude Pro/Max can't be used.** Anthropic's terms forbid subscriptions in third-party tools and accounts get banned for it. Use an Anthropic API key, or Claude Code.
 
-**2. A local model.** gleip reads your RAM (or NVIDIA VRAM) and free disk, picks the best model from [`models.sql`](models.sql) that fits, and pulls it with Ollama. You can type a different model at the prompt. Ollama must already be installed: `curl -fsSL https://ollama.com/install.sh | sh`.
+**2. A local model.** gleip reads your RAM (or NVIDIA VRAM) and free disk, picks the best model from [`models.sql`](models.sql) that fits, and pulls it with Ollama. You can type a different model at the prompt (any tag from [ollama.com/library](https://ollama.com/library)). If Ollama isn't installed, gleip installs it with Ollama's official installer (on Windows it tells you the command).
 
 **3. A gleipnir endpoint.** Use this for a model someone serves with `gleip fenrir`. You'll enter:
 - the URL, for example `https://llm.example.com/v1`

@@ -29,6 +29,9 @@ try {
     if ("sha512-$sha" -cne $meta.dist.integrity) { throw 'checksum mismatch for opencode' }
     tar -xzf "$tmp\oc.tgz" -C $tmp
     Copy-Item "$tmp\package\bin\opencode.exe" "$Bin\opencode.exe" -Force
+
+    # VS Code users get OpenCode's extension, which reads the same config gleip setup writes
+    if (Get-Command code -ErrorAction SilentlyContinue) { code --install-extension sst-dev.opencode | Out-Null }
 } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }

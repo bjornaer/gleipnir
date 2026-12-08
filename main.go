@@ -130,15 +130,15 @@ func setup() error {
 			return fmt.Errorf("%w; use option 1 or 3", err)
 		}
 		fmt.Printf("~%.0f GB usable for models; best fit: %s\n", budget, pick)
-		model = ask("Model [" + pick + "]: ")
+		model = strings.TrimPrefix(ask("Model ["+pick+"]: "), "ollama/") // OpenCode shows models as ollama/<tag>
 		if model == "" {
 			model = pick
 		}
-		if _, err := exec.LookPath("ollama"); err != nil {
-			return errors.New("ollama not found; install it first:\n  " + ollamaInstall())
+		if err := ensureOllama(); err != nil {
+			return err
 		}
-		if run("ollama", "pull", model) != 0 {
-			return errors.New("ollama pull failed")
+		if err := pull(model); err != nil {
+			return err
 		}
 		model = "ollama/" + model
 	case "3":
@@ -333,6 +333,14 @@ func chatModel(args []string) (string, error) {
 		return m, nil
 	}
 	return "", errors.New("no local model set up; run `gleip setup` and pick 2, or name one: gleip chat qwen3:8b")
+}
+
+// pull downloads a model with Ollama and explains the two usual failures.
+func pull(model string) error {
+	if run("ollama", "pull", model) == 0 {
+		return nil
+	}
+	return fmt.Errorf(`couldn't pull %s: "file does not exist" means there's no model by that name (see https://ollama.com/library); "412" means your Ollama is too old (gleip --update)`, model)
 }
 
 func ask(prompt string) string {

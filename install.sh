@@ -19,6 +19,11 @@ sha="sha256sum"; command -v sha256sum >/dev/null || sha="shasum -a 256"
   || { echo "checksum mismatch for $asset, aborting" >&2; exit 1; }
 
 [ -n "${GLEIPNIR_NO_OPENCODE:-}" ] || curl -fsSL https://opencode.ai/v2/install | bash -s -- --version "$OPENCODE_VERSION"
+# VS Code users get OpenCode's extension, which reads the same config gleip setup writes
+if [ -z "${GLEIPNIR_NO_OPENCODE:-}" ] && command -v code >/dev/null; then
+  code --install-extension sst-dev.opencode >/dev/null 2>&1 \
+    || echo "couldn't add the VS Code extension; install sst-dev.opencode from the marketplace" >&2
+fi
 
 mkdir -p "$BIN"
 install -m 755 "$tmp/$asset" "$BIN/gleip"

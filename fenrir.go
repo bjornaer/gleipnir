@@ -57,8 +57,8 @@ func fenrir(args []string) error {
 		return err
 	}
 	capOllama()
-	if run("ollama", "pull", *model) != 0 {
-		return errors.New("ollama pull failed")
+	if err := pull(*model); err != nil {
+		return err
 	}
 
 	keys := ""
