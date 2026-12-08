@@ -121,7 +121,7 @@ Clients then use `https://llm.example.com/v1` in `gleip setup` → 3.
 ```sh
 gleip --update
 ```
-This re-runs the installer, which updates gleip and OpenCode, with the same checksum checks as a fresh install.
+This upgrades Ollama (Homebrew installs, or the Linux installer; the macOS/Windows apps update themselves), then re-runs the installer, which updates gleip and OpenCode with the same checksum checks as a fresh install.
 
 ## Safety defaults
 

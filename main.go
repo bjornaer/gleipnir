@@ -56,7 +56,7 @@ Usage:
       --auth             require an API key (keys in ~/.config/gleipnir/keys)
       --listen ADDR      where to serve (default 127.0.0.1:47100; 0.0.0.0:47100 to expose)
       --model TAG        Ollama model to serve (default: best fit for this machine)
-  gleip --update         update gleip and OpenCode
+  gleip --update         update gleip, OpenCode and Ollama
   gleip --help           show this help
 
 Anything else goes straight to OpenCode (see: opencode --help), e.g.
@@ -89,6 +89,7 @@ func main() {
 		return
 	}
 	if len(os.Args) > 1 && os.Args[1] == "--update" {
+		updateOllama()
 		// Re-run the installer: same checksum checks, and it bumps the pinned OpenCode too.
 		const rel = "https://github.com/bjornaer/gleipnir/releases/latest/download/"
 		if runtime.GOOS == "windows" {
@@ -294,6 +295,17 @@ func ollamaInstall() string {
 		return "irm https://ollama.com/install.ps1 | iex"
 	}
 	return "curl -fsSL https://ollama.com/install.sh | sh"
+}
+
+// updateOllama upgrades Ollama where gleip can: Homebrew, or the Linux installer (re-running it upgrades).
+// The macOS and Windows Ollama apps update themselves.
+// ponytail: a running server keeps the old binary until restarted (brew services restart ollama).
+func updateOllama() {
+	if exec.Command("brew", "list", "ollama").Run() == nil {
+		run("brew", "upgrade", "ollama")
+	} else if _, err := exec.LookPath("ollama"); err == nil && runtime.GOOS == "linux" {
+		run("sh", "-c", ollamaInstall())
+	}
 }
 
 func ask(prompt string) string {
