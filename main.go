@@ -50,7 +50,7 @@ const help = `
 A coding agent on your own model. OpenCode inside, gleipnir around it.
 
 Usage:
-  gleip                  start coding in the current directory
+  gleip                  start coding in the current directory (inline; run opencode for the full-screen UI)
   gleip setup            choose the model: your subscription/API key, a local model, or a gleipnir endpoint
   gleip fenrir [flags]   serve a model from this machine to gleipnir clients
       --auth             require an API key (keys in ~/.config/gleipnir/keys)
@@ -106,7 +106,11 @@ func main() {
 		}
 		os.Exit(run("sh", "-c", "curl -fsSL "+rel+"install.sh | sh"))
 	}
-	os.Exit(run(opencode(), os.Args[1:]...))
+	args := os.Args[1:]
+	if len(args) == 0 {
+		args = []string{"mini"} // inline in the terminal, like Claude Code; bare `opencode` is the full-screen UI
+	}
+	os.Exit(run(opencode(), args...))
 }
 
 func setup() error {

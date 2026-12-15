@@ -28,7 +28,8 @@ The installer checks the download against the release checksums, installs `gleip
 
 ```sh
 gleip setup   # choose which model to use (once)
-gleip         # start coding in the current directory
+gleip         # start coding in the current directory, inline in your terminal
+opencode      # the same agent in OpenCode's full-screen UI
 gleip chat    # just talk to your local model, no coding tools
 gleip --help  # all commands
 ```
