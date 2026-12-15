@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -56,6 +57,8 @@ Usage:
       --auth             require an API key (keys in ~/.config/gleipnir/keys)
       --listen ADDR      where to serve (default 127.0.0.1:47100; 0.0.0.0:47100 to expose)
       --model TAG        Ollama model to serve (default: best fit for this machine)
+  gleip models [text]    list the models you can use, e.g. gleip models openrouter, gleip models :free
+  gleip model [id]       show the default model, or set it (an id from gleip models)
   gleip chat [model]     chat with your local model (no coding tools); default: the one from setup
   gleip --update         update gleip, OpenCode and Ollama
   gleip --help           show this help
@@ -81,6 +84,26 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "fenrir" {
 		if err := fenrir(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, "gleip fenrir:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "models" {
+		ids, err := listModels()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "gleip models:", err)
+			os.Exit(1)
+		}
+		for _, id := range ids {
+			if len(os.Args) < 3 || strings.Contains(id, os.Args[2]) {
+				fmt.Println(id)
+			}
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "model" {
+		if err := defaultModel(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "gleip model:", err)
 			os.Exit(1)
 		}
 		return
@@ -326,6 +349,18 @@ func chatModel(args []string) (string, error) {
 	if len(args) > 0 {
 		return args[0], nil
 	}
+	model, err := configModel()
+	if err != nil {
+		return "", err
+	}
+	if m, ok := strings.CutPrefix(model, "ollama/"); ok {
+		return m, nil
+	}
+	return "", errors.New("no local model set up; run `gleip setup` and pick 2, or name one: gleip chat qwen3:8b")
+}
+
+// configModel returns the default model from the OpenCode config ("" if none is set).
+func configModel() (string, error) {
 	path, err := configPath()
 	if err != nil {
 		return "", err
@@ -333,10 +368,41 @@ func chatModel(args []string) (string, error) {
 	var cfg struct{ Model string }
 	b, _ := os.ReadFile(path)
 	json.Unmarshal(b, &cfg)
-	if m, ok := strings.CutPrefix(cfg.Model, "ollama/"); ok {
-		return m, nil
+	return cfg.Model, nil
+}
+
+// listModels returns every provider/model id OpenCode can use.
+func listModels() ([]string, error) {
+	out, err := exec.Command(opencode(), "models").Output()
+	if err != nil {
+		return nil, fmt.Errorf("couldn't list models: %w", err)
 	}
-	return "", errors.New("no local model set up; run `gleip setup` and pick 2, or name one: gleip chat qwen3:8b")
+	return strings.Fields(string(out)), nil
+}
+
+// defaultModel prints the default model, or sets it once OpenCode confirms the id exists.
+func defaultModel(args []string) error {
+	if len(args) == 0 {
+		m, err := configModel()
+		fmt.Println(m)
+		return err
+	}
+	ids, err := listModels()
+	if err != nil {
+		return err
+	}
+	if !slices.Contains(ids, args[0]) {
+		return fmt.Errorf("no model %q; see the ids with: gleip models", args[0])
+	}
+	path, err := configPath()
+	if err != nil {
+		return err
+	}
+	if err := writeConfig(path, args[0], nil); err != nil {
+		return err
+	}
+	fmt.Println("Default model:", args[0])
+	return nil
 }
 
 // pull downloads a model with Ollama and explains the two usual failures.

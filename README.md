@@ -31,8 +31,12 @@ gleip setup   # choose which model to use (once)
 gleip         # start coding in the current directory, inline in your terminal
 opencode      # the same agent in OpenCode's full-screen UI
 gleip chat    # just talk to your local model, no coding tools
+gleip models  # list the models you can use; gleip models openrouter (or :free) narrows it
+gleip model openrouter/google/gemma-4-31b-it:free   # make one the default (gleip model alone shows it)
 gleip --help  # all commands
 ```
+
+The inline `gleip` has no `/models` picker. Switch with `gleip model <id>`, use one for a single session with `gleip mini -m <id>`, or run `opencode` for the full-screen UI, which has `/models`.
 
 ## In VS Code
 

@@ -142,3 +142,20 @@ func TestChatModel(t *testing.T) {
 		t.Errorf("arg: got %q, want qwen3:8b", m)
 	}
 }
+
+func TestDefaultModel(t *testing.T) {
+	home, bin := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", bin) // a fake opencode that knows two models
+	os.WriteFile(filepath.Join(bin, "opencode"), []byte("#!/bin/sh\necho ollama/a\necho openrouter/x/b:free\n"), 0o755)
+
+	if err := defaultModel([]string{"openrouter/x/typo"}); err == nil {
+		t.Error("unknown model: want error")
+	}
+	if err := defaultModel([]string{"openrouter/x/b:free"}); err != nil {
+		t.Fatal(err)
+	}
+	if m, _ := configModel(); m != "openrouter/x/b:free" {
+		t.Errorf("got %q, want openrouter/x/b:free", m)
+	}
+}
