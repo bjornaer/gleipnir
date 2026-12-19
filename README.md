@@ -33,6 +33,7 @@ opencode      # the same agent in OpenCode's full-screen UI
 gleip chat    # just talk to your local model, no coding tools
 gleip models  # list the models you can use; gleip models openrouter (or :free) narrows it
 gleip model openrouter/google/gemma-4-31b-it:free   # make one the default (gleip model alone shows it)
+gleip knowledge --help   # ask questions about offline Wikipedia and other ZIM archives
 gleip --help  # all commands
 ```
 
@@ -67,6 +68,44 @@ Settings are written to `~/.config/opencode/opencode.json`. An existing config i
 ## Chatting: `gleip chat`
 
 For questions that aren't about code, `gleip chat` talks to your local model directly through `ollama run`. It skips OpenCode's tools and system prompt, so replies come faster and the whole context goes to the conversation. It uses the model you picked in `gleip setup` (option 2); `gleip chat qwen3:8b` uses another. Type `/bye` to leave.
+
+## Asking an offline library: `gleip knowledge`
+
+Download archives from the [Kiwix library](https://library.kiwix.org) (Wikipedia, medical references, Wikivoyage, ...; `.zim` files) and ask questions about them. Answers come from passages found in the archives, with links to the original articles. After the models are downloaded it works offline.
+
+```sh
+gleip knowledge init                     # once: creates the index, downloads the embedding model (640 MB)
+gleip knowledge add ~/Library/zim        # a folder (searched recursively) or a single .zim
+gleip knowledge index                    # Ctrl-C any time; run it again to continue
+gleip knowledge chat                     # /sources shows the exact passages behind an answer
+gleip knowledge search "water purification"   # just the passages, no LLM
+```
+
+- **Start small.** Reading an archive is quick and keyword search works right after; embedding is the slow part (about 20 passages a second on an Apple laptop, slower on CPU only). Index one archive with `gleip knowledge index <id>`; ids are in `gleip knowledge status`. All of English Wikipedia is out of reach for now.
+- **Check the sources.** The source list comes from the search, not from the model, and gleip warns when an answer cites nothing or cites a passage that doesn't exist. The model can still misread a passage, so open the article before acting on anything medical or urgent. Links work while the chat is open.
+- **Which model answers:** the local model from `gleip setup`, or `--model qwen3:8b`.
+- **Narrow a search** with `--archive <id>` or `--lang spa`, or switch an archive off with `gleip knowledge disable <id>`.
+- **Your files:** archives are only read, never changed. The index is one file in `~/.config/gleipnir/knowledge`; set `GLEIP_KNOWLEDGE` to keep it elsewhere. After moving archives, `add` their new folder and they're relinked without indexing again.
+- **Not supported:** archives from before about 2021 (xz compression), split `.zimaa` files, and scanned PDFs without text.
+
+### In the coding agent
+
+Off by default. To let OpenCode search your library when you ask it to:
+```sh
+opencode mcp add --global knowledge -- gleip knowledge mcp
+```
+Passages it finds go to whatever model the agent uses. With a ChatGPT plan, an API key or a remote endpoint, that means they leave your machine.
+
+### Status and next steps
+
+This is a first version. It has been tried for real on macOS with five small archives (Wikipedia topic selections in English and Spanish, NHS medicines, a PDF water-treatment library); on Windows only the automated tests have run.
+
+1. **Try it on Windows, CPU only,** with WikiMed and the post-disaster library. [Open an issue](https://github.com/bjornaer/gleipnir/issues) with: the archives used, the output of `gleip knowledge status`, how long indexing took, and for any bad answer the question plus what `/sources` showed (was the right passage missing, or found but misread?).
+2. **Search quality:** if the right passages are found but ranked low, add reranking.
+3. **Very large archives** such as all of Wikipedia: faster embedding, an approximate vector index instead of comparing every passage, and reusing embeddings when a new edition of an archive comes out.
+4. **NAS and other devices:** a shared search service with keys, then a browser page.
+
+Steps 2 to 4 wait for the results of step 1.
 
 ## Serving a model: `gleip fenrir`
 
@@ -157,13 +196,13 @@ If you already have permission rules, gleip leaves them alone.
 rm ~/.opencode/bin/gleip && opencode uninstall
 # if you ran fenrir:
 sudo rm /etc/systemd/system/ollama.service.d/gleipnir.conf && sudo systemctl daemon-reload && sudo systemctl restart ollama
-rm -r ~/.config/gleipnir
+rm -r ~/.config/gleipnir   # keys and the knowledge index
 ```
 
 ## Development
 
 ```sh
-go test ./...                       # model picker, config merge, proxy auth/path filtering
+go test ./...                       # model picker, config merge, proxy auth/path filtering, knowledge search
 git tag v0.x.y && git push --tags   # CI builds all platforms and publishes the release
 ```
 
