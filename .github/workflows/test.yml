@@ -17,3 +17,54 @@ jobs:
       - run: go vet ./...
       # These two fake a Unix home directory and shell script
       - run: go test ${{ runner.os == 'Windows' && '-skip "TestChatModel|TestDefaultModel"' || '' }} ./...
+
+  # The real thing on Windows without a GPU: our installer, Ollama, a real archive, an answer with sources
+  windows-knowledge:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      GLEIP_KNOWLEDGE: ${{ github.workspace }}\my knowledge
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: install gleip and OpenCode with Windows PowerShell 5.1, the way users do
+        shell: powershell
+        run: Get-Content install.ps1 -Raw | iex
+      - name: again with PowerShell 7 (an update), then swap in this build
+        run: |
+          Get-Content install.ps1 -Raw | iex
+          go build -o "$HOME\.opencode\bin\gleip.exe" .
+          "$HOME\.opencode\bin" >> $env:GITHUB_PATH
+      - name: install Ollama
+        run: |
+          irm https://ollama.com/install.ps1 | iex
+          "$env:LOCALAPPDATA\Programs\Ollama" >> $env:GITHUB_PATH
+      - name: index
+        run: |
+          if (-not (Get-NetTCPConnection -LocalPort 11434 -State Listen -ErrorAction SilentlyContinue)) { Start-Process ollama -ArgumentList serve -WindowStyle Hidden }
+          mkdir library | Out-Null
+          curl.exe -fsSL --retry 3 -o library/water.zim https://download.kiwix.org/zim/other/zimgit-water_en_2024-08.zim
+          if ($LASTEXITCODE) { exit 1 }
+          gleip knowledge init; if ($LASTEXITCODE) { exit 1 }
+          gleip knowledge add library; if ($LASTEXITCODE) { exit 1 }
+          Measure-Command { gleip knowledge index | Out-Default } | Select-Object TotalSeconds
+          gleip knowledge status
+          ollama pull qwen3:1.7b
+      - name: search and ask
+        run: |
+          $found = gleip knowledge search --limit 3 "how long must water stand after adding bleach" | Out-String
+          $found
+          if ($found -notmatch "Water Treatment Library" -or $found -notmatch "Searched 1 of 1 archives\.") { throw "search failed" }
+          $answer = "How long must water stand after adding bleach?`n/bye" | gleip knowledge chat --model qwen3:1.7b --limit 4 | Out-String
+          $answer
+          if ($answer -notmatch "minutes" -or $answer -notmatch "127\.0\.0\.1") { throw "no answer with sources" }
+      - name: OpenCode sees the MCP server
+        run: |
+          opencode mcp add --global knowledge -- gleip knowledge mcp
+          opencode mcp list
+          Start-Sleep 10
+          $list = opencode mcp list | Out-String
+          $list
+          if ($list -notmatch "knowledge\s+connected") { throw "MCP server not connected" }

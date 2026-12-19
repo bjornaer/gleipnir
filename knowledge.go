@@ -9,7 +9,9 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -17,15 +19,16 @@ import (
 	"io"
 	"io/fs"
 	"math"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -40,14 +43,19 @@ Usage:
       --rebuild                         start over (needed after changing the chunk settings)
       --embed-model TAG                 Ollama embedding model (default ` + defaultEmbedder + `)
       --chunk-tokens N, --overlap-tokens N   passage size and overlap (default 700, 100)
-      --batch N, --threads N            passages per request, CPU threads (default 32, Ollama's choice)
+      --batch N, --threads N            passages per request, CPU threads (default 32, half the cores)
+      --no-embed                        skip the slow part: find passages by keyword, embed those when you ask
+      --embed-all                       embed everything, even if it takes more than 3 hours
   gleip knowledge status                archives, ids and indexing progress (also: list)
   gleip knowledge enable|disable <id>   include or exclude an archive from searches
   gleip knowledge remove <id>           drop an archive from the index (the ZIM file is not touched)
-  gleip knowledge search <words>        show matching passages, no LLM
+  gleip knowledge search <words>        show matching passages, no LLM (--model TAG lets one suggest extra search words)
   gleip knowledge chat                  ask questions, answered from the archives with sources
       --model TAG, --temperature T      default: the model from gleip setup, 0.2
       --archive ID[,ID], --lang CODE, --limit N   narrow the search (also for search); CODE as in status, e.g. spa
+  gleip knowledge serve                 the same chat as a web page, for phones and other computers
+      --listen ADDR                     default 127.0.0.1:47200; 0.0.0.0:47200 opens it to your network, with a key
+      --model, --temperature, --archive, --lang, --limit as for chat
   gleip knowledge mcp                   the same search as tools for OpenCode; turn on with
                                           opencode mcp add --global knowledge -- gleip knowledge mcp
 
@@ -56,7 +64,11 @@ Archive ids can be shortened. The index lives in ~/.config/gleipnir/knowledge (o
 
 const defaultEmbedder = "qwen3-embedding:0.6b" // multilingual, Apache-2.0; embeddinggemma fails to load in Ollama 0.40
 
-const schemaVersion = 1
+const schemaVersion = 2
+
+// An archive that would take longer than this to embed is embedded on demand, unless told otherwise. It's a time, not
+// a size, because speeds differ so much: 20 passages a second on an Apple laptop, one in 3 seconds on 4 CPU cores.
+const embedPatience = 3 * time.Hour
 
 const schema = `
 CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -69,21 +81,19 @@ CREATE TABLE IF NOT EXISTS archives (
   pages INTEGER NOT NULL,
   done INTEGER NOT NULL DEFAULT 0,   -- pages read so far; where indexing resumes
   failed INTEGER NOT NULL DEFAULT 0, -- pages that couldn't be read
-  embedded INTEGER NOT NULL DEFAULT 0, -- 1 once every passage has its vector
+  embedded INTEGER NOT NULL DEFAULT 0, -- 1 once every passage has its vector, 2 for embedding on demand
   state TEXT NOT NULL DEFAULT 'on'   -- on, off, removed
 );
 CREATE TABLE IF NOT EXISTS articles (id INTEGER PRIMARY KEY, archive INTEGER NOT NULL, path TEXT NOT NULL, title TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS articles_archive ON articles(archive);
 CREATE TABLE IF NOT EXISTS chunks (id INTEGER PRIMARY KEY, article INTEGER NOT NULL, seq INTEGER NOT NULL, section TEXT NOT NULL, text TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS chunks_article ON chunks(article);
-CREATE TABLE IF NOT EXISTS vectors (chunk INTEGER PRIMARY KEY, archive INTEGER NOT NULL, v BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS vectors (chunk INTEGER PRIMARY KEY, archive INTEGER NOT NULL, v BLOB NOT NULL, hash INTEGER);
+CREATE INDEX IF NOT EXISTS vectors_hash ON vectors(hash);
 CREATE VIRTUAL TABLE IF NOT EXISTS words USING fts5(title, section, text, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 2');
 `
 
-type kb struct {
-	db   *sql.DB
-	base string // URL of the local article server, if running
-}
+type kb struct{ db *sql.DB }
 
 type archive struct {
 	n                                                            int64
@@ -104,8 +114,11 @@ func knowledge(args []string) error {
 	chunkTokens := fs.Int("chunk-tokens", 0, "")
 	overlapTokens := fs.Int("overlap-tokens", -1, "")
 	batch := fs.Int("batch", 32, "")
+	noEmbed := fs.Bool("no-embed", false, "")
+	embedAll := fs.Bool("embed-all", false, "")
 	threads := fs.Int("threads", 0, "")
 	model := fs.String("model", "", "")
+	listen := fs.String("listen", "127.0.0.1:47200", "")
 	temperature := fs.Float64("temperature", 0.2, "")
 	only := fs.String("archive", "", "")
 	lang := fs.String("lang", "", "")
@@ -202,9 +215,12 @@ func knowledge(args []string) error {
 		if err != nil {
 			return err
 		}
-		return k.index(ns, *rebuild, *embedder, *chunkTokens, *overlapTokens, *batch, *threads)
+		return k.index(ns, *rebuild, *embedder, *chunkTokens, *overlapTokens, *batch, *threads, *noEmbed, *embedAll)
 	case "search":
 		q.text = []string{strings.Join(rest, " ")}
+		if *model != "" {
+			q.text = append(q.text, k.searchTerms(context.Background(), *model, q, q.text[0])...)
+		}
 		hits, note, err := k.search(q)
 		if err != nil {
 			return err
@@ -229,6 +245,16 @@ func knowledge(args []string) error {
 		return k.chat(m, *temperature, q)
 	case "mcp":
 		return k.mcp(os.Stdin, os.Stdout)
+	case "serve":
+		var names []string
+		if *model != "" {
+			names = []string{*model}
+		}
+		m, err := chatModel(names)
+		if err != nil {
+			return errors.New("no local model set up; run `gleip setup` and pick 2, or name one: gleip knowledge serve --model qwen3:8b")
+		}
+		return k.serve(*listen, m, *temperature, q)
 	}
 	return fmt.Errorf("unknown command %q; see gleip knowledge --help", cmd)
 }
@@ -257,10 +283,15 @@ func openKB() (*kb, error) {
 		db.Close()
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	if version == 0 {
-		_, err = db.Exec(schema + fmt.Sprintf(`PRAGMA user_version=%d`, schemaVersion))
-	} else if version != schemaVersion {
-		err = fmt.Errorf("%s was made by a different gleip version; delete it and run add and index again", path)
+	setVersion := fmt.Sprintf(`PRAGMA user_version=%d`, schemaVersion)
+	switch version {
+	case schemaVersion:
+	case 0:
+		_, err = db.Exec(schema + setVersion)
+	case 1: // gleip 0.3.0
+		_, err = db.Exec(`BEGIN IMMEDIATE; ALTER TABLE vectors ADD COLUMN hash INTEGER; CREATE INDEX vectors_hash ON vectors(hash); ` + setVersion + `; COMMIT`)
+	default:
+		err = fmt.Errorf("%s was made by a newer gleip; run gleip --update", path)
 	}
 	if err != nil {
 		db.Close()
@@ -405,6 +436,8 @@ func (k *kb) status() error {
 		switch {
 		case a.done > 0 && a.done < a.pages:
 			state = fmt.Sprintf("reading: %d of %d pages", a.done, a.pages)
+		case a.done > 0 && a.embedded == 2:
+			state = fmt.Sprintf("indexed by keyword, %d passages; embedded when a question needs them (%d so far; --embed-all does all)", passages, embedded)
 		case a.done > 0 && embedded < passages:
 			state = fmt.Sprintf("embedding: %d of %d passages (keyword search works already)", embedded, passages)
 		case a.done > 0:
@@ -446,7 +479,7 @@ func (k *kb) wipe(n int64) error {
 
 // index reads every selected archive's text first (fast; keyword search works from then on), then embeds it (slow).
 // Progress is committed as it goes, so killing it at any point loses at most one batch.
-func (k *kb) index(ns []int64, rebuild bool, embedder string, chunkTokens, overlapTokens, batch, threads int) error {
+func (k *kb) index(ns []int64, rebuild bool, embedder string, chunkTokens, overlapTokens, batch, threads int, noEmbed, embedAll bool) error {
 	all, err := k.archives()
 	if err != nil {
 		return err
@@ -493,7 +526,7 @@ func (k *kb) index(ns []int64, rebuild bool, embedder string, chunkTokens, overl
 			}
 			todo[i].done, todo[i].failed = 0, 0
 		}
-		if err := k.read(todo[i], newSize*4, newOverlap*4); err != nil { // ~4 characters per token
+		if err := k.read(todo[i], newSize*4, newOverlap*4, cmp.Or(threads, max(1, runtime.NumCPU()/2))); err != nil { // ~4 characters per token
 			fmt.Fprintf(os.Stderr, "\n%s: %v\n", a.title, err)
 		}
 	}
@@ -523,15 +556,47 @@ func (k *kb) index(ns []int64, rebuild bool, embedder string, chunkTokens, overl
 		return err
 	}
 	for _, a := range todo {
-		if err := k.embed(a, embedder, batch, threads); err != nil {
+		onDemand := noEmbed
+		if !noEmbed && !embedAll {
+			var mode int // keep what was chosen before
+			k.db.QueryRow(`SELECT embedded FROM archives WHERE n=?`, a.n).Scan(&mode)
+			onDemand = mode == 2
+		}
+		if onDemand {
+			if _, err := k.db.Exec(`UPDATE archives SET embedded=2 WHERE n=?`, a.n); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := k.embed(a, embedder, batch, threads, embedAll); err != nil {
 			return err
 		}
 	}
 	return k.status()
 }
 
+type parsed struct {
+	entry  zimEntry
+	data   []byte
+	title  string
+	pieces []chunk
+	err    error
+}
+
+func (p *parsed) parse(size, overlap int) {
+	if p.err != nil {
+		return
+	}
+	mime, _, _ := strings.Cut(p.entry.mime, ";")
+	var secs []section
+	p.title, secs, p.err = extract(mime, p.data)
+	p.title = cmp.Or(p.entry.title, p.title, p.entry.path)
+	p.pieces = chunks(secs, size, overlap)
+	p.data = nil
+}
+
 // read extracts an archive's text into articles, chunks and the keyword index, 200 pages per transaction.
-func (k *kb) read(a archive, size, overlap int) error {
+func (k *kb) read(a archive, size, overlap, workers int) error {
 	if a.done > 0 && a.done >= a.pages {
 		return nil
 	}
@@ -555,28 +620,32 @@ func (k *kb) read(a archive, size, overlap int) error {
 			return err
 		}
 		defer tx.Rollback()
-		for _, i := range pages[done:end] {
-			e, err := z.entry(i)
-			var data []byte
-			if err == nil {
-				data, err = z.blob(e)
+		// Decompress in order, since neighbours share a cluster; parse on several cores; write in order again.
+		read := make([]parsed, end-done)
+		for j := range read {
+			if read[j].entry, read[j].err = z.entry(pages[done+j]); read[j].err == nil {
+				read[j].data, read[j].err = z.blob(read[j].entry)
 			}
-			var title string
-			var secs []section
-			if err == nil {
-				mime, _, _ := strings.Cut(e.mime, ";")
-				title, secs, err = extract(mime, data)
-			}
+		}
+		var wg sync.WaitGroup
+		for w := range workers {
+			wg.Go(func() {
+				for j := w; j < len(read); j += workers {
+					read[j].parse(size, overlap)
+				}
+			})
+		}
+		wg.Wait()
+		for _, p := range read {
+			e, title, pieces, err := p.entry, p.title, p.pieces, p.err
 			if err != nil {
 				failed++
-				fmt.Fprintf(os.Stderr, "\r\033[Kskipped %s: %v\n", e.path, err)
+				fmt.Fprintf(os.Stderr, "\r\033[Kskipped %q: %.200q\n", e.path, err.Error()) // quoted: both come from the archive
 				continue
 			}
-			pieces := chunks(secs, size, overlap)
 			if len(pieces) == 0 {
 				continue
 			}
-			title = cmp.Or(e.title, title, e.path)
 			res, err := tx.Exec(`INSERT INTO articles (archive, path, title) VALUES (?, ?, ?)`, a.n, e.path, title)
 			if err != nil {
 				return err
@@ -610,14 +679,15 @@ func (k *kb) read(a archive, size, overlap int) error {
 	return nil
 }
 
-func (k *kb) embed(a archive, model string, batch, threads int) error {
+func (k *kb) embed(a archive, model string, batch, threads int, embedAll bool) error {
 	// CROSS JOIN makes SQLite walk the passages in id order; otherwise it sorts the whole archive for every batch.
 	const missing = `FROM chunks c CROSS JOIN articles a ON a.id=c.article WHERE a.archive=? AND c.id > ? AND c.id NOT IN (SELECT chunk FROM vectors)`
 	var total int
 	if err := k.db.QueryRow(`SELECT count(*) `+missing, a.n, 0).Scan(&total); err != nil {
 		return err
 	}
-	start, last := time.Now(), int64(0)
+	var start time.Time
+	last, counted := int64(0), 0
 	for done := 0; done < total; {
 		rows, err := k.db.Query(`SELECT c.id, a.title, c.section, c.text `+missing+` ORDER BY c.id LIMIT ?`, a.n, last, batch)
 		if err != nil {
@@ -637,32 +707,96 @@ func (k *kb) embed(a archive, model string, batch, threads int) error {
 		if err := rows.Err(); err != nil || len(ids) == 0 {
 			return err
 		}
-		vecs, err := embed(model, texts, threads)
-		if err != nil {
+		if err := k.embedPassages(model, ids, texts, threads); err != nil {
 			return fmt.Errorf("embedding failed (rerun to continue): %w", err)
 		}
-		tx, err := k.db.Begin()
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback()
-		for i, v := range vecs {
-			if _, err := tx.Exec(`INSERT OR IGNORE INTO vectors VALUES (?, ?, ?)`, ids[i], a.n, v); err != nil {
-				return err
-			}
-		}
-		if err := tx.Commit(); err != nil {
-			return err
-		}
 		done += len(ids)
-		left := time.Duration(float64(time.Since(start)) / float64(done) * float64(total-done)).Round(time.Second)
+		if start.IsZero() { // the first batch includes loading the model, so it says nothing about speed
+			start, counted = time.Now(), done
+			fmt.Printf("\r\033[K%s: embedded %d of %d passages", a.title, done, total)
+			continue
+		}
+		left := time.Duration(float64(time.Since(start)) / float64(done-counted) * float64(total-done)).Round(time.Second)
 		fmt.Printf("\r\033[K%s: embedded %d of %d passages, about %v left", a.title, done, total, left)
+		if left > embedPatience && !embedAll {
+			fmt.Printf("\nThat's too long to wait for, so passages will be embedded when a question needs them. To do it all anyway: gleip knowledge index %s --embed-all\n", a.id[:8])
+			_, err := k.db.Exec(`UPDATE archives SET embedded=2 WHERE n=?`, a.n)
+			return err
+		}
 	}
 	if total > 0 {
 		fmt.Println()
 	}
 	_, err := k.db.Exec(`UPDATE archives SET embedded=1 WHERE n=? AND done > 0 AND done >= pages`, a.n)
 	return err
+}
+
+// embedPassages stores a vector for each passage. Text embedded before, say in last month's edition of the
+// same archive, is copied instead of computed.
+func (k *kb) embedPassages(model string, ids []int64, texts []string, threads int) error {
+	vecs, hashes := make([][]byte, len(ids)), make([]int64, len(ids))
+	var todo []int
+	var todoTexts []string
+	for i, t := range texts {
+		sum := sha256.Sum256([]byte(t))
+		hashes[i] = int64(binary.LittleEndian.Uint64(sum[:]))
+		if k.db.QueryRow(`SELECT v FROM vectors WHERE hash=? LIMIT 1`, hashes[i]).Scan(&vecs[i]) != nil {
+			todo, todoTexts = append(todo, i), append(todoTexts, t)
+		}
+	}
+	if len(todo) > 0 {
+		fresh, err := embed(model, todoTexts, threads)
+		if err != nil {
+			return err
+		}
+		for j, i := range todo {
+			vecs[i] = fresh[j]
+		}
+	}
+	tx, err := k.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for i, v := range vecs {
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO vectors (chunk, archive, v, hash)
+			SELECT c.id, a.archive, ?, ? FROM chunks c JOIN articles a ON a.id=c.article WHERE c.id=?`, v, hashes[i], ids[i]); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// embedCandidates gives the best keyword matches their vectors at question time, for archives that aren't embedded
+// in advance. They're kept, so the parts of the library that get used fill in over time. It stops when it has taken
+// long enough: the search then ranks the rest by keyword alone.
+func (k *kb) embedCandidates(ids []int64) error {
+	const patience = 5 * time.Second
+	model := k.setting("embedder", defaultEmbedder)
+	var missing []int64
+	var texts []string
+	for _, id := range ids {
+		var title, section, text string
+		err := k.db.QueryRow(`SELECT a.title, c.section, c.text FROM chunks c JOIN articles a ON a.id=c.article
+			WHERE c.id=? AND c.id NOT IN (SELECT chunk FROM vectors)`, id).Scan(&title, &section, &text)
+		if err == nil {
+			missing, texts = append(missing, id), append(texts, documentPrompt(model, title, section, text))
+		} else if err != sql.ErrNoRows {
+			return err
+		}
+	}
+	batch := 1 // grows as long as this computer is quick enough
+	for start := time.Now(); len(missing) > 0 && time.Since(start) < patience; {
+		n, began := min(batch, len(missing)), time.Now()
+		if err := k.embedPassages(model, missing[:n], texts[:n], 0); err != nil {
+			return err
+		}
+		missing, texts = missing[n:], texts[n:]
+		if time.Since(began) < time.Second {
+			batch = min(batch*2, 16)
+		}
+	}
+	return nil
 }
 
 // Embedding models are trained with fixed phrasings for queries and documents.
@@ -686,12 +820,16 @@ func queryPrompt(model, q string) string {
 	return q
 }
 
-func ollamaPost(path string, body any) (*http.Response, error) {
+func ollamaPost(ctx context.Context, path string, body any) (*http.Response, error) {
 	b, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
 	}
-	res, err := http.Post("http://"+ollamaAddr+path, "application/json", bytes.NewReader(b))
+	req, err := http.NewRequestWithContext(ctx, "POST", "http://"+ollamaAddr+path, bytes.NewReader(b))
+	if err != nil {
+		return nil, err
+	}
+	res, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -729,7 +867,7 @@ func embed(model string, texts []string, threads int) ([][]byte, error) {
 	if threads > 0 {
 		body["options"] = map[string]any{"num_thread": threads}
 	}
-	res, err := ollamaPost("/api/embed", body)
+	res, err := ollamaPost(context.Background(), "/api/embed", body)
 	if err != nil {
 		return nil, err
 	}
@@ -783,6 +921,7 @@ type query struct {
 	archives []int64  // empty: all enabled
 	lang     string
 	limit    int
+	base     string // where an article server answers, for links; empty: no links
 }
 
 type hit struct {
@@ -819,7 +958,11 @@ func (k *kb) search(q query) ([]hit, string, error) {
 	}
 	byN := map[int64]archive{}
 	var in, skipped, unembedded []string
+	indexed := 0
 	for _, a := range all {
+		if a.done > 0 {
+			indexed++
+		}
 		chosen := a.state == "on"
 		if len(q.archives) > 0 {
 			chosen = slices.Contains(q.archives, a.n)
@@ -852,6 +995,12 @@ func (k *kb) search(q query) ([]hit, string, error) {
 	}
 	list := "(" + strings.Join(in, ",") + ")" // integers, safe to inline
 
+	// Only look archives up for every match when that excludes something; it's the slow part on large ones.
+	from := `words WHERE words MATCH ?`
+	if indexed != len(in) {
+		from = `words JOIN chunks c ON c.id=words.rowid JOIN articles a ON a.id=c.article WHERE words MATCH ? AND a.archive IN ` + list
+	}
+
 	scores, similarity := map[int64]float64{}, map[int64]float64{}
 	fuse := func(ids []int64) {
 		for rank, id := range ids {
@@ -859,8 +1008,9 @@ func (k *kb) search(q query) ([]hit, string, error) {
 		}
 	}
 
-	var passages int
-	if err := k.db.QueryRow(`SELECT count(*) FROM chunks`).Scan(&passages); err != nil {
+	var candidates []int64
+	var passages int // near enough, and instant where count(*) reads the whole table
+	if err := k.db.QueryRow(`SELECT coalesce(max(id), 0) FROM chunks`).Scan(&passages); err != nil {
 		return nil, note, err
 	}
 	for _, text := range q.text {
@@ -888,15 +1038,19 @@ func (k *kb) search(q query) ([]hit, string, error) {
 		if len(terms) == 0 {
 			continue
 		}
-		ids, err := k.ids(`SELECT words.rowid FROM words JOIN chunks c ON c.id=words.rowid JOIN articles a ON a.id=c.article
-			WHERE words MATCH ? AND a.archive IN `+list+` ORDER BY bm25(words, 4, 2, 1) LIMIT ?`, strings.Join(terms, " OR "), depth)
+		ids, err := k.ids(`SELECT words.rowid FROM `+from+` ORDER BY bm25(words, 4, 2, 1) LIMIT ?`, strings.Join(terms, " OR "), depth)
 		if err != nil {
 			return nil, note, err
 		}
 		fuse(ids)
+		candidates = append(candidates, ids...)
 	}
 
-	if vecs, err := k.queryVectors(q.text); err != nil {
+	vecs, err := k.queryVectors(q.text)
+	if err == nil {
+		err = k.embedCandidates(candidates)
+	}
+	if err != nil {
 		note += " Keyword search only: " + err.Error() + "."
 	} else {
 		rows, err := k.db.Query(`SELECT chunk, v FROM vectors WHERE archive IN ` + list)
@@ -968,8 +1122,8 @@ func (k *kb) search(q query) ([]hit, string, error) {
 		a := byN[n]
 		h.Archive, h.ArchiveID, h.Language = a.title, a.id, a.language
 		h.Score, h.Similarity = scores[id], similarity[id]
-		if k.base != "" {
-			h.URL = k.base + "/" + a.id[:8] + "/" + (&url.URL{Path: h.Path}).EscapedPath()
+		if q.base != "" {
+			h.URL = q.base + "/" + a.id[:8] + "/" + (&url.URL{Path: h.Path}).EscapedPath()
 			if page, ok := strings.CutPrefix(h.Section, "page "); ok {
 				h.URL += "#page=" + page
 			}
@@ -1030,46 +1184,6 @@ func (k *kb) open(id string) (*zim, archive, error) {
 	return z, a, err
 }
 
-// serveArticles makes source links clickable: it serves the archives' own pages on a random local port
-// for as long as the process runs.
-func (k *kb) serveArticles() error {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return err
-	}
-	k.base = "http://" + ln.Addr().String()
-	go http.Serve(ln, k.articleHandler(ln.Addr().String()))
-	return nil
-}
-
-func (k *kb) articleHandler(host string) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		id, path, ok := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
-		if !ok || r.Host != host { // a foreign Host means another site is probing us through DNS
-			http.NotFound(w, r)
-			return
-		}
-		z, _, err := k.open(id)
-		if err != nil {
-			http.NotFound(w, r)
-			return
-		}
-		defer z.close()
-		e, data, err := z.get(z.content, path)
-		if err != nil {
-			http.NotFound(w, r)
-			return
-		}
-		// Archive pages are untrusted: no scripts, and nothing loaded from or sent to the internet.
-		if e.mime != "application/pdf" { // browsers refuse to show a sandboxed PDF
-			w.Header().Set("Content-Security-Policy", "sandbox allow-popups; default-src "+k.base+" data: 'unsafe-inline'; script-src 'none'; form-action 'none'")
-		}
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Content-Type", e.mime)
-		w.Write(data)
-	})
-}
-
 const chatRules = `You answer questions using numbered passages from the user's offline library.
 
 Rules:
@@ -1089,19 +1203,17 @@ func (k *kb) chat(model string, temperature float64, q query) error {
 	if err := ensureOllama(); err != nil {
 		return err
 	}
-	if err := k.serveArticles(); err != nil {
+	var err error
+	if q.base, err = k.serveArticles(); err != nil {
 		return err
 	}
 	if strings.HasSuffix(model, "cloud") {
 		fmt.Println("WARNING: this is an Ollama cloud model: your questions and passages from your archives are sent to Ollama's servers.")
 	}
 	fmt.Printf("Asking %s about your archives. /sources shows the passages behind the last answer, /bye leaves.\n", model)
-	size, _ := strconv.Atoi(k.setting("chunk", "700"))
-	options := map[string]any{"temperature": temperature, "num_ctx": q.limit*size*3/2 + 4096} // Ollama's default context would cut the passages off
 
 	var history []message
 	var hits []hit
-	var previous string
 	for {
 		fmt.Print("\n> ")
 		question, err := in.ReadString('\n')
@@ -1118,34 +1230,81 @@ func (k *kb) chat(model string, temperature float64, q query) error {
 		if question == "" {
 			continue
 		}
-		q.text = []string{question}
-		if previous != "" {
-			q.text = append(q.text, previous+" "+question) // "how long does it take?" means nothing on its own
-		}
 		var note string
-		if hits, note, err = k.search(q); err != nil {
+		if hits, note, err = k.searchFollowUp(context.Background(), model, q, question, history); err != nil {
 			return err
 		}
 		fmt.Println(note)
 		if len(hits) == 0 {
-			fmt.Println("Nothing in your archives matches, so there's no answer to give.")
+			fmt.Println(nothingFound)
 			continue
 		}
-		msgs := append([]message{{"system", chatRules}}, history...)
-		// The question goes before and after: small models otherwise lose it behind the passages and answer the last one again.
-		msgs = append(msgs, message{"user", "New question: " + question + "\n\n" + passages(hits) + "\n" + note + "\n\nAnswer this question: " + question})
-		answer, err := generate(context.Background(), model, msgs, options, os.Stdout)
+		answer, err := k.answer(context.Background(), model, temperature, question, history, hits, note, os.Stdout)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "gleip:", err)
 			continue
 		}
 		fmt.Print("\n\n" + sources(answer, hits))
-		start := []rune(answer)
-		previous = question + " " + string(start[:min(len(start), 200)]) // "it" is often something the answer named
-		// Without its [n] marks: the next question's passages are numbered anew, and the model would copy the old ones.
-		history = append(history, message{"user", question}, message{"assistant", citation.ReplaceAllString(answer, "")})
-		history = history[max(0, len(history)-6):] // three exchanges, without their passages
+		history = append(history, message{"user", question}, message{"assistant", answer})
 	}
+}
+
+const nothingFound = "Nothing in your archives matches, so there's no answer to give."
+
+// searchFollowUp searches for the question and, since "how long does it take?" means nothing on its own, also for
+// the question together with the last exchange. "It" is often something the answer named, hence its first lines.
+func (k *kb) searchFollowUp(ctx context.Context, model string, q query, question string, history []message) ([]hit, string, error) {
+	q.text = []string{question}
+	if n := len(history); n >= 2 {
+		start := []rune(history[n-1].Content)
+		q.text = append(q.text, history[n-2].Content+" "+string(start[:min(len(start), 200)])+" "+question)
+	}
+	q.text = append(q.text, k.searchTerms(ctx, model, q, q.text[len(q.text)-1])...)
+	return k.search(q)
+}
+
+// searchTerms asks the model for words the archives might use: "too cold" is filed under hypothermia, and a Spanish
+// question needs English words in an English archive. Embeddings bridge that by themselves, so this only runs for
+// archives that are embedded on demand, where a passage must first match by keyword. No answer, no harm.
+func (k *kb) searchTerms(ctx context.Context, model string, q query, question string) []string {
+	all, err := k.archives()
+	if err != nil {
+		return nil
+	}
+	var languages []string
+	for _, a := range all {
+		chosen := a.state == "on" && len(q.archives) == 0 || slices.Contains(q.archives, a.n)
+		if chosen && a.embedded == 2 && !slices.Contains(languages, a.language) {
+			languages = append(languages, a.language)
+		}
+	}
+	if len(languages) == 0 {
+		return nil
+	}
+	prompt := "An encyclopedia will be searched by keyword to answer the question below. List up to 8 search words or short names: " +
+		"first the likely title of the article that answers it, then technical terms and synonyms. Write them in these languages (ISO codes): " +
+		strings.Join(languages, ", ") + ". Reply with only the list, separated by commas.\n\nQuestion: " + question
+	res, err := ollamaChat(ctx, map[string]any{"model": model, "messages": []message{{"user", prompt}}, "think": false,
+		"options": map[string]any{"temperature": 0, "num_predict": 500}}, io.Discard)
+	if err != nil || strings.TrimSpace(res) == "" {
+		return nil
+	}
+	words := []rune(res)
+	return []string{string(words[:min(len(words), 300)])}
+}
+
+// answer has the model answer from the passages, streaming to w. history alternates questions and answers.
+func (k *kb) answer(ctx context.Context, model string, temperature float64, question string, history []message, hits []hit, note string, w io.Writer) (string, error) {
+	msgs := []message{{"system", chatRules}}
+	for _, m := range history[max(0, len(history)-6):] { // three exchanges, without their passages
+		// Nor their [n] marks: these passages are numbered anew, and the model would copy the old numbers.
+		msgs = append(msgs, message{m.Role, citation.ReplaceAllString(m.Content, "")})
+	}
+	// The question goes before and after: small models otherwise lose it behind the passages and answer the last one again.
+	msgs = append(msgs, message{"user", "New question: " + question + "\n\n" + passages(hits) + "\n" + note + "\n\nAnswer this question: " + question})
+	size, _ := strconv.Atoi(k.setting("chunk", "700"))
+	options := map[string]any{"temperature": temperature, "num_ctx": len(hits)*size*3/2 + 4096} // Ollama's default context would cut the passages off
+	return generate(ctx, model, msgs, options, w)
 }
 
 func passages(hits []hit) string {
@@ -1158,36 +1317,50 @@ func passages(hits []hit) string {
 
 var citation = regexp.MustCompile(`[\[【](\d+(?:\s*,\s*\d+)*)[^\]】\d]*[\]】]`)
 
-// sources lists what the answer cited. It comes from the search results, never from the model, so a source
-// can't be invented; a citation of a passage that doesn't exist is called out.
-func sources(answer string, hits []hit) string {
-	cited := map[int]bool{}
+// checkCitations returns the passage numbers an answer cites, and a warning if that's none or some don't exist.
+func checkCitations(answer string, passages int) (cited []int, warning string) {
+	cited = []int{}
 	for _, m := range citation.FindAllStringSubmatch(answer, -1) {
 		for _, s := range strings.Split(m[1], ",") {
 			n, _ := strconv.Atoi(strings.TrimSpace(s))
-			cited[n] = true
+			if n < 1 || n > passages {
+				warning = "WARNING: the answer cites passages that don't exist; don't trust those claims."
+			} else if !slices.Contains(cited, n) {
+				cited = append(cited, n)
+			}
 		}
 	}
+	slices.Sort(cited)
+	if len(cited) == 0 && warning == "" {
+		warning = "No sources cited: treat this answer as unsupported by your library."
+	}
+	return cited, warning
+}
+
+// sources lists what the answer cited. It comes from the search results, never from the model, so a source
+// can't be invented.
+func sources(answer string, hits []hit) string {
 	var b strings.Builder
-	for i, h := range hits {
-		if cited[i+1] {
-			fmt.Fprintf(&b, "[%d] %s\n    %s\n", i+1, h.source(), cmp.Or(h.URL, h.Path))
-			delete(cited, i+1)
-		}
-	}
-	out := "Sources\n" + b.String()
-	if b.Len() == 0 {
-		out = "No sources cited: treat this answer as unsupported by your library.\n"
-	}
+	cited, warning := checkCitations(answer, len(hits))
 	if len(cited) > 0 {
-		out += "WARNING: the answer also cites passages that don't exist; don't trust those claims.\n"
+		b.WriteString("Sources\n")
 	}
-	return out
+	for _, n := range cited {
+		fmt.Fprintf(&b, "[%d] %s\n    %s\n", n, hits[n-1].source(), cmp.Or(hits[n-1].URL, hits[n-1].Path))
+	}
+	if warning != "" {
+		b.WriteString(warning + "\n")
+	}
+	return b.String()
 }
 
 // generate streams an Ollama chat reply to w and returns it.
 func generate(ctx context.Context, model string, msgs []message, options map[string]any, w io.Writer) (string, error) {
-	res, err := ollamaPost("/api/chat", map[string]any{"model": model, "messages": msgs, "options": options, "stream": true})
+	return ollamaChat(ctx, map[string]any{"model": model, "messages": msgs, "options": options}, w)
+}
+
+func ollamaChat(ctx context.Context, body map[string]any, w io.Writer) (string, error) {
+	res, err := ollamaPost(ctx, "/api/chat", body)
 	if err != nil {
 		return "", err
 	}

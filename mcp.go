@@ -12,7 +12,7 @@ import (
 )
 
 const mcpTools = `[
- {"name":"search_knowledge","description":"Search the user's offline library (Wikipedia, medical and other reference archives). Use it when the user asks about their library or offline knowledge. Cite the title, archive and url of passages you rely on.",
+ {"name":"search_knowledge","description":"Search the user's offline library (Wikipedia, medical and other reference archives). Use it when the user asks about their library or offline knowledge. If nothing fits, try again with technical terms or synonyms, in the language of the archive. Cite the title, archive and url of passages you rely on.",
   "inputSchema":{"type":"object","required":["query"],"properties":{
    "query":{"type":"string","description":"A question or keywords"},
    "archives":{"type":"array","items":{"type":"string"},"description":"Archive ids from list_knowledge_sources; default: all enabled"},
@@ -47,56 +47,65 @@ type rpcRequest struct {
 }
 
 func (k *kb) mcp(r io.Reader, w io.Writer) error {
-	if err := k.serveArticles(); err != nil {
+	base, err := k.serveArticles()
+	if err != nil {
 		return err
 	}
 	out := json.NewEncoder(w)
 	lines := bufio.NewScanner(r)
 	lines.Buffer(nil, 4<<20)
 	for lines.Scan() {
-		var req rpcRequest
-		reply := map[string]any{"jsonrpc": "2.0"}
-		if err := json.Unmarshal(lines.Bytes(), &req); err != nil {
-			reply["id"], reply["error"] = nil, map[string]any{"code": -32700, "message": err.Error()}
-		} else if len(req.ID) == 0 {
-			continue // a notification: no reply
-		} else {
-			reply["id"] = req.ID
-			switch req.Method {
-			case "initialize":
-				reply["result"] = map[string]any{
-					"protocolVersion": req.Params.ProtocolVersion,
-					"capabilities":    map[string]any{"tools": map[string]any{}},
-					"serverInfo":      map[string]any{"name": "gleip-knowledge", "version": "1"},
-				}
-			case "ping":
-				reply["result"] = map[string]any{}
-			case "tools/list":
-				reply["result"] = map[string]any{"tools": json.RawMessage(mcpTools)}
-			case "tools/call":
-				data, err := k.callTool(req)
-				if err != nil {
-					data = map[string]any{"error": err.Error()}
-				}
-				// The same data twice, as MCP asks: structured for clients that run code on it, text for the rest.
-				text, _ := json.Marshal(data)
-				reply["result"] = map[string]any{"content": []any{map[string]any{"type": "text", "text": string(text)}}, "structuredContent": data, "isError": err != nil}
-			default:
-				reply["error"] = map[string]any{"code": -32601, "message": "unknown method " + req.Method}
+		if reply := k.rpc(lines.Bytes(), base); reply != nil {
+			if err := out.Encode(reply); err != nil {
+				return err
 			}
-		}
-		if err := out.Encode(reply); err != nil {
-			return err
 		}
 	}
 	return lines.Err()
 }
 
-func (k *kb) callTool(req rpcRequest) (map[string]any, error) {
+// rpc answers one JSON-RPC message; nil for notifications, which get no reply.
+func (k *kb) rpc(msg []byte, base string) map[string]any {
+	var req rpcRequest
+	reply := map[string]any{"jsonrpc": "2.0"}
+	if err := json.Unmarshal(msg, &req); err != nil {
+		reply["id"], reply["error"] = nil, map[string]any{"code": -32700, "message": err.Error()}
+		return reply
+	}
+	if len(req.ID) == 0 {
+		return nil
+	}
+	reply["id"] = req.ID
+	switch req.Method {
+	case "initialize":
+		reply["result"] = map[string]any{
+			"protocolVersion": req.Params.ProtocolVersion,
+			"capabilities":    map[string]any{"tools": map[string]any{}},
+			"serverInfo":      map[string]any{"name": "gleip-knowledge", "version": "1"},
+		}
+	case "ping":
+		reply["result"] = map[string]any{}
+	case "tools/list":
+		reply["result"] = map[string]any{"tools": json.RawMessage(mcpTools)}
+	case "tools/call":
+		data, err := k.callTool(req, base)
+		if err != nil {
+			data = map[string]any{"error": err.Error()}
+		}
+		// The same data twice, as MCP asks: structured for clients that run code on it, text for the rest.
+		text, _ := json.Marshal(data)
+		reply["result"] = map[string]any{"content": []any{map[string]any{"type": "text", "text": string(text)}}, "structuredContent": data, "isError": err != nil}
+	default:
+		reply["error"] = map[string]any{"code": -32601, "message": "unknown method " + req.Method}
+	}
+	return reply
+}
+
+func (k *kb) callTool(req rpcRequest, base string) (map[string]any, error) {
 	args := req.Params.Arguments
 	switch req.Params.Name {
 	case "search_knowledge":
-		q := query{text: []string{args.Query}, lang: args.Language, limit: 8}
+		q := query{text: []string{args.Query}, lang: args.Language, limit: 8, base: base}
 		if args.Limit > 0 {
 			q.limit = min(args.Limit, 50)
 		}

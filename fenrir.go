@@ -63,7 +63,7 @@ func fenrir(args []string) error {
 
 	keys := ""
 	if *auth {
-		if keys, err = ensureKeys(); err != nil {
+		if keys, err = ensureKeys("keys"); err != nil {
 			return err
 		}
 	}
@@ -130,12 +130,13 @@ func validKey(file, got string) bool {
 	return ok
 }
 
-func ensureKeys() (string, error) {
+// ensureKeys returns the named key file in ~/.config/gleipnir, generating a first key if it has none.
+func ensureKeys(name string) (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
 	}
-	file := filepath.Join(home, ".config", "gleipnir", "keys")
+	file := filepath.Join(home, ".config", "gleipnir", name)
 	if b, err := os.ReadFile(file); err == nil && len(strings.TrimSpace(string(b))) > 0 {
 		return file, nil
 	}

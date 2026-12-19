@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Library</title>
+<style>
+  :root { color-scheme: light dark; --line: light-dark(#d5d5d0, #3c3c3a); --soft: light-dark(#f3f3ef, #262625); --accent: light-dark(#0b57a4, #8ab8ee); --warn: light-dark(#9a3412, #fdba74) }
+  * { box-sizing: border-box }
+  body { font: 1rem/1.55 system-ui, sans-serif; margin: 0 auto; max-width: 46rem; min-height: 100dvh; display: flex; flex-direction: column; padding: 0 1rem }
+  header { display: flex; gap: 1rem; align-items: center; justify-content: space-between; padding: .75rem 0; border-bottom: 1px solid var(--line) }
+  h1 { font-size: 1.1rem; margin: 0 }
+  main { flex: 1; padding: 1rem 0 }
+  .question { font-size: 1.1rem; margin: 1.75rem 0 .5rem; overflow-wrap: anywhere }
+  .answer { white-space: pre-wrap; overflow-wrap: anywhere }
+  .note { color: GrayText; font-size: .875rem }
+  .warning { color: var(--warn); font-weight: 600 }
+  a { color: var(--accent) }
+  .answer { margin-bottom: 1rem }
+  details { border-top: 1px solid var(--line); padding: .5rem 0 }
+  summary { cursor: pointer; padding: .25rem 0; overflow-wrap: anywhere }
+  details p { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--soft); padding: .75rem; max-height: 20rem; overflow: auto }
+  form { display: flex; gap: .5rem; position: sticky; bottom: 0; background: Canvas; padding: .75rem 0 max(.75rem, env(safe-area-inset-bottom)) }
+  input, select, button { font: inherit; padding: .6rem .75rem; border: 1px solid var(--line); border-radius: .5rem; background: Field; color: FieldText; min-height: 2.75rem }
+  input { flex: 1; min-width: 0 }
+  select { max-width: 60% }
+  button { background: var(--accent); color: Canvas; border-color: transparent; cursor: pointer }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }
+</style>
+<header>
+  <h1>Library</h1>
+  <select id="archive" aria-label="Archive to search"><option value="">All archives</option></select>
+</header>
+<main id="log"><p class="note">Answers come from the archives on this server. Check the sources before acting on anything medical or urgent.</p></main>
+<form id="ask">
+  <input id="question" aria-label="Question" placeholder="Ask your library" autocomplete="off" required>
+  <button id="send">Ask</button>
+</form>
+<script>
+const $ = id => document.getElementById(id)
+let history = [], running = null
+
+// Text from archives and the model only ever goes in as text, never as HTML.
+function el(tag, cls, text) {
+  const e = document.createElement(tag)
+  if (cls) e.className = cls
+  if (text) e.textContent = text
+  return e
+}
+
+async function post(path, body, signal) {
+  for (;;) {
+    const res = await fetch(path, { method: 'POST', signal, body: JSON.stringify(body),
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + (localStorage.key || '') } })
+    if (res.status !== 401) {
+      if (!res.ok) throw new Error(await res.text())
+      return res
+    }
+    await askKey()
+  }
+}
+
+let keyPrompt = null
+function askKey() {
+  return keyPrompt ??= new Promise(done => {
+    const form = el('form'), input = el('input'), button = el('button', '', 'Open')
+    input.type = 'password'; input.required = true
+    input.placeholder = 'Key (from the owner of this library)'
+    input.setAttribute('aria-label', input.placeholder)
+    form.append(input, button)
+    form.onsubmit = e => { e.preventDefault(); localStorage.key = input.value.trim(); form.remove(); keyPrompt = null; done() }
+    $('log').append(form)
+    input.focus()
+  })
+}
+
+// Shows **bold** as bold and [2] as a link to source 2; everything else as plain text.
+function render(box, text, passages) {
+  box.replaceChildren()
+  for (const part of text.split(/(\*\*[^*\n]+\*\*|[\[【]\d+(?:\s*,\s*\d+)*[^\]】\d]*[\]】])/)) {
+    const bold = part.match(/^\*\*(.+)\*\*$/), cite = part.match(/^[\[【](\d[\d,\s]*)/)
+    if (bold) box.append(el('strong', '', bold[1]))
+    else if (cite) for (const n of cite[1].split(',').map(Number)) {
+      const p = passages[n - 1]
+      const a = el(p ? 'a' : 'span', p ? '' : 'warning', `[${n}]`)
+      if (p) { a.href = p.url; a.target = '_blank'; a.rel = 'noopener'; a.title = p.title }
+      box.append(a)
+    }
+    else box.append(part)
+  }
+}
+
+$('ask').onsubmit = async e => {
+  e.preventDefault()
+  if (running) return running.abort()
+  const question = $('question').value.trim()
+  if (!question) return
+  $('question').value = ''; $('send').textContent = 'Stop'
+  const turn = el('section'), status = el('p', 'note', 'Searching…'), box = el('div', 'answer')
+  status.setAttribute('role', 'status')
+  turn.append(el('h2', 'question', question), status, box)
+  $('log').append(turn)
+  turn.scrollIntoView({ block: 'start' })
+  running = new AbortController()
+  let text = '', passages = []
+  const handle = m => {
+    if (m.error) throw new Error(m.error)
+    if (m.passages) { passages = m.passages; status.textContent = m.note + ' Reading…' }
+    if (m.text) { text += m.text; render(box, text, passages) }
+    if (m.cited) {
+      status.textContent = status.textContent.replace(' Reading…', '')
+      if (m.warning) turn.append(el('p', 'warning', m.warning))
+      passages.forEach((p, i) => {
+        const d = el('details'), s = el('summary', '', `[${i + 1}] ${p.title}${p.section ? ', ' + p.section : ''} — ${p.archive}${m.cited.includes(i + 1) ? '' : ' (not cited)'}`)
+        const a = el('a', '', 'Open the original')
+        a.href = p.url; a.target = '_blank'; a.rel = 'noopener'
+        d.append(s, a, el('p', '', p.text))
+        turn.append(d)
+      })
+      history.push({ role: 'user', content: question }, { role: 'assistant', content: text })
+      history = history.slice(-6)
+    }
+  }
+  try {
+    const res = await post('/ask', { question, history, archive: $('archive').value }, running.signal)
+    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader()
+    for (let rest = ''; ;) {
+      const { value, done } = await reader.read()
+      if (done) break
+      const lines = (rest + value).split('\n')
+      rest = lines.pop()
+      lines.filter(Boolean).forEach(l => handle(JSON.parse(l)))
+    }
+  } catch (err) {
+    status.textContent = ''
+    turn.append(el('p', 'warning', err.name === 'AbortError' ? 'Stopped.' : err.message))
+  }
+  running = null; $('send').textContent = 'Ask'
+}
+
+post('/archives', {}).then(r => r.json()).then(list => {
+  for (const a of list) {
+    const o = el('option', '', `${a.title} (${a.language})`)
+    o.value = a.id
+    $('archive').append(o)
+  }
+}).catch(err => $('log').append(el('p', 'warning', err.message)))
+</script>
+</html>

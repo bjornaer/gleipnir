@@ -81,12 +81,29 @@ gleip knowledge chat                     # /sources shows the exact passages beh
 gleip knowledge search "water purification"   # just the passages, no LLM
 ```
 
-- **Start small.** Reading an archive is quick and keyword search works right after; embedding is the slow part (about 20 passages a second on an Apple laptop, slower on CPU only). Index one archive with `gleip knowledge index <id>`; ids are in `gleip knowledge status`. All of English Wikipedia is out of reach for now.
+- **Large archives work too.** Reading is quick: WikiMed's 104,000 articles take under two minutes on an Apple laptop. Embedding, which finds passages by meaning rather than by word, is the slow part, so if it would take more than 3 hours gleip skips it and embeds only the best keyword matches when you ask. `chat` then also has the model suggest search words first. `--no-embed` does this for any archive, which suits computers without a GPU; `--embed-all` embeds everything.
+- **New editions:** put the new file in the folder, run `scan` and `index`, then `remove` the old one. Text that didn't change isn't embedded again.
 - **Check the sources.** The source list comes from the search, not from the model, and gleip warns when an answer cites nothing or cites a passage that doesn't exist. The model can still misread a passage, so open the article before acting on anything medical or urgent. Links work while the chat is open.
 - **Which model answers:** the local model from `gleip setup`, or `--model qwen3:8b`.
 - **Narrow a search** with `--archive <id>` or `--lang spa`, or switch an archive off with `gleip knowledge disable <id>`.
 - **Your files:** archives are only read, never changed. The index is one file in `~/.config/gleipnir/knowledge`; set `GLEIP_KNOWLEDGE` to keep it elsewhere. After moving archives, `add` their new folder and they're relinked without indexing again.
 - **Not supported:** archives from before about 2021 (xz compression), split `.zimaa` files, and scanned PDFs without text.
+
+### On your phone and other computers
+
+Run this on the machine that has the archives, such as a NAS or an always-on PC:
+```sh
+gleip knowledge serve                          # this machine only: http://127.0.0.1:47200
+gleip knowledge serve --listen 0.0.0.0:47200   # your whole network, with a key
+```
+Open `http://<its address>:47200` in a browser and enter the key it printed. Keys live in `~/.config/gleipnir/knowledge-keys`, one per line; delete a line to lock someone out. The answers are generated on that machine, so phones do no work.
+
+It speaks plain HTTP. That's fine at home; from outside, use a VPN or put [HTTPS in front](#exposing-it-to-the-internet-https) (with port 47200). Anyone with a link to an article can open that archive's articles until the server restarts, even without a key.
+
+A coding agent on another computer can use the same library:
+```sh
+opencode mcp add --global knowledge --url http://<its address>:47200/mcp --header "Authorization=Bearer glp_..."
+```
 
 ### In the coding agent
 
@@ -96,16 +113,9 @@ opencode mcp add --global knowledge -- gleip knowledge mcp
 ```
 Passages it finds go to whatever model the agent uses. With a ChatGPT plan, an API key or a remote endpoint, that means they leave your machine.
 
-### Status and next steps
+### Found a problem?
 
-This is a first version. It has been tried for real on macOS with five small archives (Wikipedia topic selections in English and Spanish, NHS medicines, a PDF water-treatment library); on Windows only the automated tests have run.
-
-1. **Try it on Windows, CPU only,** with WikiMed and the post-disaster library. [Open an issue](https://github.com/bjornaer/gleipnir/issues) with: the archives used, the output of `gleip knowledge status`, how long indexing took, and for any bad answer the question plus what `/sources` showed (was the right passage missing, or found but misread?).
-2. **Search quality:** if the right passages are found but ranked low, add reranking.
-3. **Very large archives** such as all of Wikipedia: faster embedding, an approximate vector index instead of comparing every passage, and reusing embeddings when a new edition of an archive comes out.
-4. **NAS and other devices:** a shared search service with keys, then a browser page.
-
-Steps 2 to 4 wait for the results of step 1.
+[Open an issue](https://github.com/bjornaer/gleipnir/issues) with the output of `gleip knowledge status`, your hardware, and for a bad answer: the question, the model, and what `/sources` showed. That tells whether the right passage wasn't found, or was found but misread.
 
 ## Serving a model: `gleip fenrir`
 
