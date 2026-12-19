@@ -35,6 +35,8 @@ jobs:
       - name: again with PowerShell 7 (an update), then swap in this build
         run: |
           Get-Content install.ps1 -Raw | iex
+          powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-Content install.ps1 -Raw | iex" # as gleip --update does
+          if ($LASTEXITCODE) { exit 1 }
           go build -o "$HOME\.opencode\bin\gleip.exe" .
           "$HOME\.opencode\bin" >> $env:GITHUB_PATH
       - name: install Ollama
