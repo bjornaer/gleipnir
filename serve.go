@@ -78,7 +78,17 @@ func (k *kb) serve(listen, model string, temperature float64, q query) error {
 		fmt.Println("Open to your network; visitors need a key from", keys, "(one per line; changes apply immediately).")
 		fmt.Println("This is plain HTTP: fine at home. Over the internet, put it behind HTTPS or a VPN, or keys travel in clear text.")
 	}
-	fmt.Printf("Serving your library at http://%s, answers by %s. Ctrl-C stops it.\n", ln.Addr(), model)
+	fmt.Printf("Serving your library, answers by %s. Ctrl-C stops it. Open:\n", model)
+	if addr := ln.Addr().(*net.TCPAddr); addr.IP.IsUnspecified() {
+		addrs, _ := net.InterfaceAddrs()
+		for _, a := range addrs {
+			if ip, ok := a.(*net.IPNet); ok && ip.IP.To4() != nil && !ip.IP.IsLinkLocalUnicast() {
+				fmt.Printf("  http://%s:%d\n", ip.IP, addr.Port)
+			}
+		}
+	} else {
+		fmt.Printf("  http://%s\n", addr)
+	}
 	srv := &http.Server{Handler: k.handler(keys, model, temperature, q), ReadHeaderTimeout: 10 * time.Second}
 	return srv.Serve(ln)
 }
