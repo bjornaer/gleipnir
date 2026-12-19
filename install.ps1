@@ -13,9 +13,10 @@ try {
     # gleip, verified against the release checksums
     $asset = "gleip-windows-$arch.exe"
     Invoke-WebRequest "$Repo/$asset" -OutFile "$tmp\$asset" -UseBasicParsing
-    $sums = (Invoke-WebRequest "$Repo/checksums.txt" -UseBasicParsing).Content
-    $want = ($sums -split "`n" | Where-Object { $_ -match " $([regex]::Escape($asset))$" }) -replace ' .*', ''
-    if ((Get-FileHash "$tmp\$asset" -Algorithm SHA256).Hash -ne $want.Trim()) { throw "checksum mismatch for $asset" }
+    # Through a file: GitHub serves it as binary, so .Content would be bytes, not text
+    Invoke-WebRequest "$Repo/checksums.txt" -OutFile "$tmp\checksums.txt" -UseBasicParsing
+    $want = (Get-Content "$tmp\checksums.txt" | Where-Object { $_ -match " $([regex]::Escape($asset))$" }) -replace ' .*', ''
+    if (-not $want -or (Get-FileHash "$tmp\$asset" -Algorithm SHA256).Hash -ne $want) { throw "checksum mismatch for $asset" }
     # A running exe can't be overwritten on Windows but can be renamed (gleip --update runs from it)
     Remove-Item "$Bin\gleip.exe.old" -Force -ErrorAction SilentlyContinue
     if (Test-Path "$Bin\gleip.exe") { Move-Item "$Bin\gleip.exe" "$Bin\gleip.exe.old" -Force }
