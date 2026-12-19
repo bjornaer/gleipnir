@@ -47,7 +47,7 @@ Usage:
   gleip knowledge status                archives, ids and indexing progress (also: list)
   gleip knowledge enable|disable <id>   include or exclude an archive from searches
   gleip knowledge remove <id>           drop an archive from the index (the ZIM file is not touched)
-  gleip knowledge search <words>        show matching passages, no LLM
+  gleip knowledge search <words>        show matching passages, no LLM (--model TAG lets one suggest extra search words)
   gleip knowledge chat                  ask questions, answered from the archives with sources
       --model TAG, --temperature T      default: the model from gleip setup, 0.2
       --archive ID[,ID], --lang CODE, --limit N   narrow the search (also for search); CODE as in status, e.g. spa
@@ -216,6 +216,9 @@ func knowledge(args []string) error {
 		return k.index(ns, *rebuild, *embedder, *chunkTokens, *overlapTokens, *batch, *threads, *noEmbed, *embedAll)
 	case "search":
 		q.text = []string{strings.Join(rest, " ")}
+		if *model != "" {
+			q.text = append(q.text, k.searchTerms(context.Background(), *model, q, q.text[0])...)
+		}
 		hits, note, err := k.search(q)
 		if err != nil {
 			return err
@@ -1189,7 +1192,7 @@ func (k *kb) chat(model string, temperature float64, q query) error {
 			continue
 		}
 		var note string
-		if hits, note, err = k.searchFollowUp(q, question, history); err != nil {
+		if hits, note, err = k.searchFollowUp(context.Background(), model, q, question, history); err != nil {
 			return err
 		}
 		fmt.Println(note)
@@ -1211,13 +1214,44 @@ const nothingFound = "Nothing in your archives matches, so there's no answer to 
 
 // searchFollowUp searches for the question and, since "how long does it take?" means nothing on its own, also for
 // the question together with the last exchange. "It" is often something the answer named, hence its first lines.
-func (k *kb) searchFollowUp(q query, question string, history []message) ([]hit, string, error) {
+func (k *kb) searchFollowUp(ctx context.Context, model string, q query, question string, history []message) ([]hit, string, error) {
 	q.text = []string{question}
 	if n := len(history); n >= 2 {
 		start := []rune(history[n-1].Content)
 		q.text = append(q.text, history[n-2].Content+" "+string(start[:min(len(start), 200)])+" "+question)
 	}
+	q.text = append(q.text, k.searchTerms(ctx, model, q, q.text[len(q.text)-1])...)
 	return k.search(q)
+}
+
+// searchTerms asks the model for words the archives might use: "too cold" is filed under hypothermia, and a Spanish
+// question needs English words in an English archive. Embeddings bridge that by themselves, so this only runs for
+// archives that are embedded on demand, where a passage must first match by keyword. No answer, no harm.
+func (k *kb) searchTerms(ctx context.Context, model string, q query, question string) []string {
+	all, err := k.archives()
+	if err != nil {
+		return nil
+	}
+	var languages []string
+	for _, a := range all {
+		chosen := a.state == "on" && len(q.archives) == 0 || slices.Contains(q.archives, a.n)
+		if chosen && a.embedded == 2 && !slices.Contains(languages, a.language) {
+			languages = append(languages, a.language)
+		}
+	}
+	if len(languages) == 0 {
+		return nil
+	}
+	prompt := "An encyclopedia will be searched by keyword to answer the question below. List up to 8 search words or short names: " +
+		"first the likely title of the article that answers it, then technical terms and synonyms. Write them in these languages (ISO codes): " +
+		strings.Join(languages, ", ") + ". Reply with only the list, separated by commas.\n\nQuestion: " + question
+	res, err := ollamaChat(ctx, map[string]any{"model": model, "messages": []message{{"user", prompt}}, "think": false,
+		"options": map[string]any{"temperature": 0, "num_predict": 500}}, io.Discard)
+	if err != nil || strings.TrimSpace(res) == "" {
+		return nil
+	}
+	words := []rune(res)
+	return []string{string(words[:min(len(words), 300)])}
 }
 
 // answer has the model answer from the passages, streaming to w. history alternates questions and answers.
@@ -1283,7 +1317,11 @@ func sources(answer string, hits []hit) string {
 
 // generate streams an Ollama chat reply to w and returns it.
 func generate(ctx context.Context, model string, msgs []message, options map[string]any, w io.Writer) (string, error) {
-	res, err := ollamaPost(ctx, "/api/chat", map[string]any{"model": model, "messages": msgs, "options": options, "stream": true})
+	return ollamaChat(ctx, map[string]any{"model": model, "messages": msgs, "options": options}, w)
+}
+
+func ollamaChat(ctx context.Context, body map[string]any, w io.Writer) (string, error) {
+	res, err := ollamaPost(ctx, "/api/chat", body)
 	if err != nil {
 		return "", err
 	}

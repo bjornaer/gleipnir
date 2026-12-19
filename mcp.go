@@ -12,7 +12,7 @@ import (
 )
 
 const mcpTools = `[
- {"name":"search_knowledge","description":"Search the user's offline library (Wikipedia, medical and other reference archives). Use it when the user asks about their library or offline knowledge. Cite the title, archive and url of passages you rely on.",
+ {"name":"search_knowledge","description":"Search the user's offline library (Wikipedia, medical and other reference archives). Use it when the user asks about their library or offline knowledge. If nothing fits, try again with technical terms or synonyms, in the language of the archive. Cite the title, archive and url of passages you rely on.",
   "inputSchema":{"type":"object","required":["query"],"properties":{
    "query":{"type":"string","description":"A question or keywords"},
    "archives":{"type":"array","items":{"type":"string"},"description":"Archive ids from list_knowledge_sources; default: all enabled"},

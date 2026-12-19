@@ -167,7 +167,7 @@ func (k *kb) handler(keys, model string, temperature float64, q query) http.Hand
 					return err
 				}
 			}
-			hits, note, err := k.searchFollowUp(q, ask.Question, ask.History)
+			hits, note, err := k.searchFollowUp(r.Context(), model, q, ask.Question, ask.History)
 			if err != nil {
 				return err
 			}
