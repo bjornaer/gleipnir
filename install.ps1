@@ -17,7 +17,9 @@ try {
     # Through a file: GitHub serves it as binary, so .Content would be bytes, not text
     Invoke-WebRequest "$Repo/checksums.txt" -OutFile "$tmp\checksums.txt" -UseBasicParsing
     $want = (Get-Content "$tmp\checksums.txt" | Where-Object { $_ -match " $([regex]::Escape($asset))$" }) -replace ' .*', ''
-    if (-not $want -or (Get-FileHash "$tmp\$asset" -Algorithm SHA256).Hash -ne $want) { throw "checksum mismatch for $asset" }
+    # Not Get-FileHash: it's missing when PowerShell 7 starts 5.1, as gleip --update can
+    $got = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([IO.File]::ReadAllBytes("$tmp\$asset"))) -replace '-', ''
+    if (-not $want -or $got -ne $want) { throw "checksum mismatch for $asset" }
     # A running exe can't be overwritten on Windows but can be renamed (gleip --update runs from it)
     Remove-Item "$Bin\gleip.exe.old" -Force -ErrorAction SilentlyContinue
     if (Test-Path "$Bin\gleip.exe") { Move-Item "$Bin\gleip.exe" "$Bin\gleip.exe.old" -Force }
