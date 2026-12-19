@@ -1,5 +1,6 @@
 # irm https://github.com/bjornaer/gleipnir/releases/latest/download/install.ps1 | iex
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue' # drawing the bar makes downloads many times slower in PowerShell 5.1
 
 $OpenCodeVersion = '2.3.0'
 $Repo = 'https://github.com/bjornaer/gleipnir/releases/latest/download'
