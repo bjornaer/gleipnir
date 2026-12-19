@@ -9,7 +9,9 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -41,6 +43,8 @@ Usage:
       --embed-model TAG                 Ollama embedding model (default ` + defaultEmbedder + `)
       --chunk-tokens N, --overlap-tokens N   passage size and overlap (default 700, 100)
       --batch N, --threads N            passages per request, CPU threads (default 32, Ollama's choice)
+      --no-embed                        skip the slow part: find passages by keyword, embed those when you ask
+      --embed-all                       embed everything, even archives so large that gleip would skip it
   gleip knowledge status                archives, ids and indexing progress (also: list)
   gleip knowledge enable|disable <id>   include or exclude an archive from searches
   gleip knowledge remove <id>           drop an archive from the index (the ZIM file is not touched)
@@ -56,7 +60,11 @@ Archive ids can be shortened. The index lives in ~/.config/gleipnir/knowledge (o
 
 const defaultEmbedder = "qwen3-embedding:0.6b" // multilingual, Apache-2.0; embeddinggemma fails to load in Ollama 0.40
 
-const schemaVersion = 1
+const schemaVersion = 2
+
+// Above this many passages an archive is embedded on demand unless told otherwise: at 20 a second on a good
+// laptop this is three hours, and all of Wikipedia would be weeks.
+const embedAllLimit = 200_000
 
 const schema = `
 CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -69,14 +77,15 @@ CREATE TABLE IF NOT EXISTS archives (
   pages INTEGER NOT NULL,
   done INTEGER NOT NULL DEFAULT 0,   -- pages read so far; where indexing resumes
   failed INTEGER NOT NULL DEFAULT 0, -- pages that couldn't be read
-  embedded INTEGER NOT NULL DEFAULT 0, -- 1 once every passage has its vector
+  embedded INTEGER NOT NULL DEFAULT 0, -- 1 once every passage has its vector, 2 for embedding on demand
   state TEXT NOT NULL DEFAULT 'on'   -- on, off, removed
 );
 CREATE TABLE IF NOT EXISTS articles (id INTEGER PRIMARY KEY, archive INTEGER NOT NULL, path TEXT NOT NULL, title TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS articles_archive ON articles(archive);
 CREATE TABLE IF NOT EXISTS chunks (id INTEGER PRIMARY KEY, article INTEGER NOT NULL, seq INTEGER NOT NULL, section TEXT NOT NULL, text TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS chunks_article ON chunks(article);
-CREATE TABLE IF NOT EXISTS vectors (chunk INTEGER PRIMARY KEY, archive INTEGER NOT NULL, v BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS vectors (chunk INTEGER PRIMARY KEY, archive INTEGER NOT NULL, v BLOB NOT NULL, hash INTEGER);
+CREATE INDEX IF NOT EXISTS vectors_hash ON vectors(hash);
 CREATE VIRTUAL TABLE IF NOT EXISTS words USING fts5(title, section, text, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 2');
 `
 
@@ -104,6 +113,8 @@ func knowledge(args []string) error {
 	chunkTokens := fs.Int("chunk-tokens", 0, "")
 	overlapTokens := fs.Int("overlap-tokens", -1, "")
 	batch := fs.Int("batch", 32, "")
+	noEmbed := fs.Bool("no-embed", false, "")
+	embedAll := fs.Bool("embed-all", false, "")
 	threads := fs.Int("threads", 0, "")
 	model := fs.String("model", "", "")
 	temperature := fs.Float64("temperature", 0.2, "")
@@ -202,7 +213,7 @@ func knowledge(args []string) error {
 		if err != nil {
 			return err
 		}
-		return k.index(ns, *rebuild, *embedder, *chunkTokens, *overlapTokens, *batch, *threads)
+		return k.index(ns, *rebuild, *embedder, *chunkTokens, *overlapTokens, *batch, *threads, *noEmbed, *embedAll)
 	case "search":
 		q.text = []string{strings.Join(rest, " ")}
 		hits, note, err := k.search(q)
@@ -257,10 +268,15 @@ func openKB() (*kb, error) {
 		db.Close()
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	if version == 0 {
-		_, err = db.Exec(schema + fmt.Sprintf(`PRAGMA user_version=%d`, schemaVersion))
-	} else if version != schemaVersion {
-		err = fmt.Errorf("%s was made by a different gleip version; delete it and run add and index again", path)
+	setVersion := fmt.Sprintf(`PRAGMA user_version=%d`, schemaVersion)
+	switch version {
+	case schemaVersion:
+	case 0:
+		_, err = db.Exec(schema + setVersion)
+	case 1: // gleip 0.3.0
+		_, err = db.Exec(`BEGIN IMMEDIATE; ALTER TABLE vectors ADD COLUMN hash INTEGER; CREATE INDEX vectors_hash ON vectors(hash); ` + setVersion + `; COMMIT`)
+	default:
+		err = fmt.Errorf("%s was made by a newer gleip; run gleip --update", path)
 	}
 	if err != nil {
 		db.Close()
@@ -405,6 +421,8 @@ func (k *kb) status() error {
 		switch {
 		case a.done > 0 && a.done < a.pages:
 			state = fmt.Sprintf("reading: %d of %d pages", a.done, a.pages)
+		case a.done > 0 && a.embedded == 2:
+			state = fmt.Sprintf("indexed by keyword, %d passages; embedded when a question needs them (%d so far; --embed-all does all)", passages, embedded)
 		case a.done > 0 && embedded < passages:
 			state = fmt.Sprintf("embedding: %d of %d passages (keyword search works already)", embedded, passages)
 		case a.done > 0:
@@ -446,7 +464,7 @@ func (k *kb) wipe(n int64) error {
 
 // index reads every selected archive's text first (fast; keyword search works from then on), then embeds it (slow).
 // Progress is committed as it goes, so killing it at any point loses at most one batch.
-func (k *kb) index(ns []int64, rebuild bool, embedder string, chunkTokens, overlapTokens, batch, threads int) error {
+func (k *kb) index(ns []int64, rebuild bool, embedder string, chunkTokens, overlapTokens, batch, threads int, noEmbed, embedAll bool) error {
 	all, err := k.archives()
 	if err != nil {
 		return err
@@ -523,6 +541,20 @@ func (k *kb) index(ns []int64, rebuild bool, embedder string, chunkTokens, overl
 		return err
 	}
 	for _, a := range todo {
+		onDemand := noEmbed
+		if !noEmbed && !embedAll {
+			// Keep what was chosen before; otherwise decide by size.
+			var mode, passages int
+			k.db.QueryRow(`SELECT embedded FROM archives WHERE n=?`, a.n).Scan(&mode)
+			k.db.QueryRow(`SELECT count(*) FROM chunks c JOIN articles a ON a.id=c.article WHERE a.archive=?`, a.n).Scan(&passages)
+			onDemand = mode == 2 || mode == 0 && passages > embedAllLimit
+		}
+		if onDemand {
+			if _, err := k.db.Exec(`UPDATE archives SET embedded=2 WHERE n=?`, a.n); err != nil {
+				return err
+			}
+			continue
+		}
 		if err := k.embed(a, embedder, batch, threads); err != nil {
 			return err
 		}
@@ -569,7 +601,7 @@ func (k *kb) read(a archive, size, overlap int) error {
 			}
 			if err != nil {
 				failed++
-				fmt.Fprintf(os.Stderr, "\r\033[Kskipped %s: %v\n", e.path, err)
+				fmt.Fprintf(os.Stderr, "\r\033[Kskipped %q: %.200q\n", e.path, err.Error()) // quoted: both come from the archive
 				continue
 			}
 			pieces := chunks(secs, size, overlap)
@@ -637,22 +669,8 @@ func (k *kb) embed(a archive, model string, batch, threads int) error {
 		if err := rows.Err(); err != nil || len(ids) == 0 {
 			return err
 		}
-		vecs, err := embed(model, texts, threads)
-		if err != nil {
+		if err := k.embedPassages(model, ids, texts, threads); err != nil {
 			return fmt.Errorf("embedding failed (rerun to continue): %w", err)
-		}
-		tx, err := k.db.Begin()
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback()
-		for i, v := range vecs {
-			if _, err := tx.Exec(`INSERT OR IGNORE INTO vectors VALUES (?, ?, ?)`, ids[i], a.n, v); err != nil {
-				return err
-			}
-		}
-		if err := tx.Commit(); err != nil {
-			return err
 		}
 		done += len(ids)
 		left := time.Duration(float64(time.Since(start)) / float64(done) * float64(total-done)).Round(time.Second)
@@ -663,6 +681,70 @@ func (k *kb) embed(a archive, model string, batch, threads int) error {
 	}
 	_, err := k.db.Exec(`UPDATE archives SET embedded=1 WHERE n=? AND done > 0 AND done >= pages`, a.n)
 	return err
+}
+
+// embedPassages stores a vector for each passage. Text embedded before, say in last month's edition of the
+// same archive, is copied instead of computed.
+func (k *kb) embedPassages(model string, ids []int64, texts []string, threads int) error {
+	vecs, hashes := make([][]byte, len(ids)), make([]int64, len(ids))
+	var todo []int
+	var todoTexts []string
+	for i, t := range texts {
+		sum := sha256.Sum256([]byte(t))
+		hashes[i] = int64(binary.LittleEndian.Uint64(sum[:]))
+		if k.db.QueryRow(`SELECT v FROM vectors WHERE hash=? LIMIT 1`, hashes[i]).Scan(&vecs[i]) != nil {
+			todo, todoTexts = append(todo, i), append(todoTexts, t)
+		}
+	}
+	if len(todo) > 0 {
+		fresh, err := embed(model, todoTexts, threads)
+		if err != nil {
+			return err
+		}
+		for j, i := range todo {
+			vecs[i] = fresh[j]
+		}
+	}
+	tx, err := k.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for i, v := range vecs {
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO vectors (chunk, archive, v, hash)
+			SELECT c.id, a.archive, ?, ? FROM chunks c JOIN articles a ON a.id=c.article WHERE c.id=?`, v, hashes[i], ids[i]); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// embedCandidates gives the best keyword matches their vectors at question time, for archives that aren't embedded
+// in advance. They're kept, so the parts of the library that get used fill in over time. It stops when it has taken
+// long enough: the search then ranks the rest by keyword alone.
+func (k *kb) embedCandidates(ids []int64) error {
+	const patience, batch = 5 * time.Second, 8
+	model := k.setting("embedder", defaultEmbedder)
+	var missing []int64
+	var texts []string
+	for _, id := range ids {
+		var title, section, text string
+		err := k.db.QueryRow(`SELECT a.title, c.section, c.text FROM chunks c JOIN articles a ON a.id=c.article
+			WHERE c.id=? AND c.id NOT IN (SELECT chunk FROM vectors)`, id).Scan(&title, &section, &text)
+		if err == nil {
+			missing, texts = append(missing, id), append(texts, documentPrompt(model, title, section, text))
+		} else if err != sql.ErrNoRows {
+			return err
+		}
+	}
+	for start := time.Now(); len(missing) > 0 && time.Since(start) < patience; {
+		n := min(batch, len(missing))
+		if err := k.embedPassages(model, missing[:n], texts[:n], 0); err != nil {
+			return err
+		}
+		missing, texts = missing[n:], texts[n:]
+	}
+	return nil
 }
 
 // Embedding models are trained with fixed phrasings for queries and documents.
@@ -819,7 +901,11 @@ func (k *kb) search(q query) ([]hit, string, error) {
 	}
 	byN := map[int64]archive{}
 	var in, skipped, unembedded []string
+	indexed := 0
 	for _, a := range all {
+		if a.done > 0 {
+			indexed++
+		}
 		chosen := a.state == "on"
 		if len(q.archives) > 0 {
 			chosen = slices.Contains(q.archives, a.n)
@@ -852,6 +938,12 @@ func (k *kb) search(q query) ([]hit, string, error) {
 	}
 	list := "(" + strings.Join(in, ",") + ")" // integers, safe to inline
 
+	// Only look archives up for every match when that excludes something; it's the slow part on large ones.
+	from := `words WHERE words MATCH ?`
+	if indexed != len(in) {
+		from = `words JOIN chunks c ON c.id=words.rowid JOIN articles a ON a.id=c.article WHERE words MATCH ? AND a.archive IN ` + list
+	}
+
 	scores, similarity := map[int64]float64{}, map[int64]float64{}
 	fuse := func(ids []int64) {
 		for rank, id := range ids {
@@ -859,8 +951,9 @@ func (k *kb) search(q query) ([]hit, string, error) {
 		}
 	}
 
-	var passages int
-	if err := k.db.QueryRow(`SELECT count(*) FROM chunks`).Scan(&passages); err != nil {
+	var candidates []int64
+	var passages int // near enough, and instant where count(*) reads the whole table
+	if err := k.db.QueryRow(`SELECT coalesce(max(id), 0) FROM chunks`).Scan(&passages); err != nil {
 		return nil, note, err
 	}
 	for _, text := range q.text {
@@ -888,15 +981,19 @@ func (k *kb) search(q query) ([]hit, string, error) {
 		if len(terms) == 0 {
 			continue
 		}
-		ids, err := k.ids(`SELECT words.rowid FROM words JOIN chunks c ON c.id=words.rowid JOIN articles a ON a.id=c.article
-			WHERE words MATCH ? AND a.archive IN `+list+` ORDER BY bm25(words, 4, 2, 1) LIMIT ?`, strings.Join(terms, " OR "), depth)
+		ids, err := k.ids(`SELECT words.rowid FROM `+from+` ORDER BY bm25(words, 4, 2, 1) LIMIT ?`, strings.Join(terms, " OR "), depth)
 		if err != nil {
 			return nil, note, err
 		}
 		fuse(ids)
+		candidates = append(candidates, ids...)
 	}
 
-	if vecs, err := k.queryVectors(q.text); err != nil {
+	vecs, err := k.queryVectors(q.text)
+	if err == nil {
+		err = k.embedCandidates(candidates)
+	}
+	if err != nil {
 		note += " Keyword search only: " + err.Error() + "."
 	} else {
 		rows, err := k.db.Query(`SELECT chunk, v FROM vectors WHERE archive IN ` + list)

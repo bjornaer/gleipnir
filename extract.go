@@ -31,21 +31,38 @@ func extract(mime string, data []byte) (title string, secs []section, err error)
 }
 
 func pdfSections(data []byte) ([]section, error) {
+	if len(data) > 9 && bytes.HasPrefix(data, []byte("%PDF-")) {
+		data = bytes.Clone(data) // the library insists on this exact header; many real files have a space or comment there
+		copy(data, "%PDF-1.7\n")
+	}
 	r, err := pdf.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		return nil, err
 	}
 	var secs []section
+	var firstErr error
 	for i := 1; i <= r.NumPage(); i++ {
-		text, err := r.Page(i).GetPlainText(nil)
-		if err != nil {
-			return nil, err
+		text, err := pdfPage(r, i)
+		if err != nil && firstErr == nil {
+			firstErr = err
 		}
 		if text = tidy(text); text != "" {
 			secs = append(secs, section{fmt.Sprintf("page %d", i), text})
 		}
 	}
-	return secs, nil
+	if len(secs) == 0 {
+		return nil, firstErr
+	}
+	return secs, nil // a book with one damaged page is still worth having
+}
+
+func pdfPage(r *pdf.Reader, i int) (text string, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("unreadable: %v", r)
+		}
+	}()
+	return r.Page(i).GetPlainText(nil)
 }
 
 // Page furniture. Superscript references go too: "[1]" in the text would look like one of our citations.
