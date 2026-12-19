@@ -60,6 +60,7 @@ Usage:
   gleip models [text]    list the models you can use, e.g. gleip models openrouter, gleip models :free
   gleip model [id]       show the default model, or set it (an id from gleip models)
   gleip chat [model]     chat with your local model (no coding tools); default: the one from setup
+  gleip knowledge        ask questions about offline Wikipedia and other ZIM archives (gleip knowledge --help)
   gleip --update         update gleip, OpenCode and Ollama
   gleip --help           show this help
 
@@ -84,6 +85,13 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "fenrir" {
 		if err := fenrir(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, "gleip fenrir:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "knowledge" {
+		if err := knowledge(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "gleip knowledge:", err)
 			os.Exit(1)
 		}
 		return

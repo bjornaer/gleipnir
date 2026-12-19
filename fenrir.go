@@ -26,7 +26,7 @@ import (
 	"time"
 )
 
-const ollamaAddr = "127.0.0.1:11434"
+var ollamaAddr = "127.0.0.1:11434"
 
 func fenrir(args []string) error {
 	fs := flag.NewFlagSet("fenrir", flag.ExitOnError)
