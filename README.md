@@ -81,7 +81,7 @@ gleip knowledge chat                     # /sources shows the exact passages beh
 gleip knowledge search "water purification"   # just the passages, no LLM
 ```
 
-- **Large archives work too.** Reading is quick: WikiMed's 104,000 articles take under two minutes on an Apple laptop. Embedding, which finds passages by meaning rather than by word, is the slow part, so above 200,000 passages gleip skips it and embeds only the best keyword matches when you ask. `chat` then also has the model suggest search words first. `--no-embed` does this for any archive, which suits computers without a GPU; `--embed-all` embeds everything.
+- **Large archives work too.** Reading is quick: WikiMed's 104,000 articles take under two minutes on an Apple laptop. Embedding, which finds passages by meaning rather than by word, is the slow part, so if it would take more than 3 hours gleip skips it and embeds only the best keyword matches when you ask. `chat` then also has the model suggest search words first. `--no-embed` does this for any archive, which suits computers without a GPU; `--embed-all` embeds everything.
 - **New editions:** put the new file in the folder, run `scan` and `index`, then `remove` the old one. Text that didn't change isn't embedded again.
 - **Check the sources.** The source list comes from the search, not from the model, and gleip warns when an answer cites nothing or cites a passage that doesn't exist. The model can still misread a passage, so open the article before acting on anything medical or urgent. Links work while the chat is open.
 - **Which model answers:** the local model from `gleip setup`, or `--model qwen3:8b`.

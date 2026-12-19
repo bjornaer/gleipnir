@@ -24,9 +24,11 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -41,9 +43,9 @@ Usage:
       --rebuild                         start over (needed after changing the chunk settings)
       --embed-model TAG                 Ollama embedding model (default ` + defaultEmbedder + `)
       --chunk-tokens N, --overlap-tokens N   passage size and overlap (default 700, 100)
-      --batch N, --threads N            passages per request, CPU threads (default 32, Ollama's choice)
+      --batch N, --threads N            passages per request, CPU threads (default 32, half the cores)
       --no-embed                        skip the slow part: find passages by keyword, embed those when you ask
-      --embed-all                       embed everything, even archives so large that gleip would skip it
+      --embed-all                       embed everything, even if it takes more than 3 hours
   gleip knowledge status                archives, ids and indexing progress (also: list)
   gleip knowledge enable|disable <id>   include or exclude an archive from searches
   gleip knowledge remove <id>           drop an archive from the index (the ZIM file is not touched)
@@ -64,9 +66,9 @@ const defaultEmbedder = "qwen3-embedding:0.6b" // multilingual, Apache-2.0; embe
 
 const schemaVersion = 2
 
-// Above this many passages an archive is embedded on demand unless told otherwise: at 20 a second on a good
-// laptop this is three hours, and all of Wikipedia would be weeks.
-const embedAllLimit = 200_000
+// An archive that would take longer than this to embed is embedded on demand, unless told otherwise. It's a time, not
+// a size, because speeds differ so much: 20 passages a second on an Apple laptop, one in 3 seconds on 4 CPU cores.
+const embedPatience = 3 * time.Hour
 
 const schema = `
 CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -524,7 +526,7 @@ func (k *kb) index(ns []int64, rebuild bool, embedder string, chunkTokens, overl
 			}
 			todo[i].done, todo[i].failed = 0, 0
 		}
-		if err := k.read(todo[i], newSize*4, newOverlap*4); err != nil { // ~4 characters per token
+		if err := k.read(todo[i], newSize*4, newOverlap*4, cmp.Or(threads, max(1, runtime.NumCPU()/2))); err != nil { // ~4 characters per token
 			fmt.Fprintf(os.Stderr, "\n%s: %v\n", a.title, err)
 		}
 	}
@@ -556,11 +558,9 @@ func (k *kb) index(ns []int64, rebuild bool, embedder string, chunkTokens, overl
 	for _, a := range todo {
 		onDemand := noEmbed
 		if !noEmbed && !embedAll {
-			// Keep what was chosen before; otherwise decide by size.
-			var mode, passages int
+			var mode int // keep what was chosen before
 			k.db.QueryRow(`SELECT embedded FROM archives WHERE n=?`, a.n).Scan(&mode)
-			k.db.QueryRow(`SELECT count(*) FROM chunks c JOIN articles a ON a.id=c.article WHERE a.archive=?`, a.n).Scan(&passages)
-			onDemand = mode == 2 || mode == 0 && passages > embedAllLimit
+			onDemand = mode == 2
 		}
 		if onDemand {
 			if _, err := k.db.Exec(`UPDATE archives SET embedded=2 WHERE n=?`, a.n); err != nil {
@@ -568,15 +568,35 @@ func (k *kb) index(ns []int64, rebuild bool, embedder string, chunkTokens, overl
 			}
 			continue
 		}
-		if err := k.embed(a, embedder, batch, threads); err != nil {
+		if err := k.embed(a, embedder, batch, threads, embedAll); err != nil {
 			return err
 		}
 	}
 	return k.status()
 }
 
+type parsed struct {
+	entry  zimEntry
+	data   []byte
+	title  string
+	pieces []chunk
+	err    error
+}
+
+func (p *parsed) parse(size, overlap int) {
+	if p.err != nil {
+		return
+	}
+	mime, _, _ := strings.Cut(p.entry.mime, ";")
+	var secs []section
+	p.title, secs, p.err = extract(mime, p.data)
+	p.title = cmp.Or(p.entry.title, p.title, p.entry.path)
+	p.pieces = chunks(secs, size, overlap)
+	p.data = nil
+}
+
 // read extracts an archive's text into articles, chunks and the keyword index, 200 pages per transaction.
-func (k *kb) read(a archive, size, overlap int) error {
+func (k *kb) read(a archive, size, overlap, workers int) error {
 	if a.done > 0 && a.done >= a.pages {
 		return nil
 	}
@@ -600,28 +620,32 @@ func (k *kb) read(a archive, size, overlap int) error {
 			return err
 		}
 		defer tx.Rollback()
-		for _, i := range pages[done:end] {
-			e, err := z.entry(i)
-			var data []byte
-			if err == nil {
-				data, err = z.blob(e)
+		// Decompress in order, since neighbours share a cluster; parse on several cores; write in order again.
+		read := make([]parsed, end-done)
+		for j := range read {
+			if read[j].entry, read[j].err = z.entry(pages[done+j]); read[j].err == nil {
+				read[j].data, read[j].err = z.blob(read[j].entry)
 			}
-			var title string
-			var secs []section
-			if err == nil {
-				mime, _, _ := strings.Cut(e.mime, ";")
-				title, secs, err = extract(mime, data)
-			}
+		}
+		var wg sync.WaitGroup
+		for w := range workers {
+			wg.Go(func() {
+				for j := w; j < len(read); j += workers {
+					read[j].parse(size, overlap)
+				}
+			})
+		}
+		wg.Wait()
+		for _, p := range read {
+			e, title, pieces, err := p.entry, p.title, p.pieces, p.err
 			if err != nil {
 				failed++
 				fmt.Fprintf(os.Stderr, "\r\033[Kskipped %q: %.200q\n", e.path, err.Error()) // quoted: both come from the archive
 				continue
 			}
-			pieces := chunks(secs, size, overlap)
 			if len(pieces) == 0 {
 				continue
 			}
-			title = cmp.Or(e.title, title, e.path)
 			res, err := tx.Exec(`INSERT INTO articles (archive, path, title) VALUES (?, ?, ?)`, a.n, e.path, title)
 			if err != nil {
 				return err
@@ -655,14 +679,15 @@ func (k *kb) read(a archive, size, overlap int) error {
 	return nil
 }
 
-func (k *kb) embed(a archive, model string, batch, threads int) error {
+func (k *kb) embed(a archive, model string, batch, threads int, embedAll bool) error {
 	// CROSS JOIN makes SQLite walk the passages in id order; otherwise it sorts the whole archive for every batch.
 	const missing = `FROM chunks c CROSS JOIN articles a ON a.id=c.article WHERE a.archive=? AND c.id > ? AND c.id NOT IN (SELECT chunk FROM vectors)`
 	var total int
 	if err := k.db.QueryRow(`SELECT count(*) `+missing, a.n, 0).Scan(&total); err != nil {
 		return err
 	}
-	start, last := time.Now(), int64(0)
+	var start time.Time
+	last, counted := int64(0), 0
 	for done := 0; done < total; {
 		rows, err := k.db.Query(`SELECT c.id, a.title, c.section, c.text `+missing+` ORDER BY c.id LIMIT ?`, a.n, last, batch)
 		if err != nil {
@@ -686,8 +711,18 @@ func (k *kb) embed(a archive, model string, batch, threads int) error {
 			return fmt.Errorf("embedding failed (rerun to continue): %w", err)
 		}
 		done += len(ids)
-		left := time.Duration(float64(time.Since(start)) / float64(done) * float64(total-done)).Round(time.Second)
+		if start.IsZero() { // the first batch includes loading the model, so it says nothing about speed
+			start, counted = time.Now(), done
+			fmt.Printf("\r\033[K%s: embedded %d of %d passages", a.title, done, total)
+			continue
+		}
+		left := time.Duration(float64(time.Since(start)) / float64(done-counted) * float64(total-done)).Round(time.Second)
 		fmt.Printf("\r\033[K%s: embedded %d of %d passages, about %v left", a.title, done, total, left)
+		if left > embedPatience && !embedAll {
+			fmt.Printf("\nThat's too long to wait for, so passages will be embedded when a question needs them. To do it all anyway: gleip knowledge index %s --embed-all\n", a.id[:8])
+			_, err := k.db.Exec(`UPDATE archives SET embedded=2 WHERE n=?`, a.n)
+			return err
+		}
 	}
 	if total > 0 {
 		fmt.Println()
@@ -736,7 +771,7 @@ func (k *kb) embedPassages(model string, ids []int64, texts []string, threads in
 // in advance. They're kept, so the parts of the library that get used fill in over time. It stops when it has taken
 // long enough: the search then ranks the rest by keyword alone.
 func (k *kb) embedCandidates(ids []int64) error {
-	const patience, batch = 5 * time.Second, 8
+	const patience = 5 * time.Second
 	model := k.setting("embedder", defaultEmbedder)
 	var missing []int64
 	var texts []string
@@ -750,12 +785,16 @@ func (k *kb) embedCandidates(ids []int64) error {
 			return err
 		}
 	}
+	batch := 1 // grows as long as this computer is quick enough
 	for start := time.Now(); len(missing) > 0 && time.Since(start) < patience; {
-		n := min(batch, len(missing))
+		n, began := min(batch, len(missing)), time.Now()
 		if err := k.embedPassages(model, missing[:n], texts[:n], 0); err != nil {
 			return err
 		}
 		missing, texts = missing[n:], texts[n:]
+		if time.Since(began) < time.Second {
+			batch = min(batch*2, 16)
+		}
 	}
 	return nil
 }
