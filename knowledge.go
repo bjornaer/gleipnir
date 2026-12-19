@@ -19,7 +19,6 @@ import (
 	"io"
 	"io/fs"
 	"math"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -52,6 +51,9 @@ Usage:
   gleip knowledge chat                  ask questions, answered from the archives with sources
       --model TAG, --temperature T      default: the model from gleip setup, 0.2
       --archive ID[,ID], --lang CODE, --limit N   narrow the search (also for search); CODE as in status, e.g. spa
+  gleip knowledge serve                 the same chat as a web page, for phones and other computers
+      --listen ADDR                     default 127.0.0.1:47200; 0.0.0.0:47200 opens it to your network, with a key
+      --model, --temperature, --archive, --lang, --limit as for chat
   gleip knowledge mcp                   the same search as tools for OpenCode; turn on with
                                           opencode mcp add --global knowledge -- gleip knowledge mcp
 
@@ -89,10 +91,7 @@ CREATE INDEX IF NOT EXISTS vectors_hash ON vectors(hash);
 CREATE VIRTUAL TABLE IF NOT EXISTS words USING fts5(title, section, text, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 2');
 `
 
-type kb struct {
-	db   *sql.DB
-	base string // URL of the local article server, if running
-}
+type kb struct{ db *sql.DB }
 
 type archive struct {
 	n                                                            int64
@@ -117,6 +116,7 @@ func knowledge(args []string) error {
 	embedAll := fs.Bool("embed-all", false, "")
 	threads := fs.Int("threads", 0, "")
 	model := fs.String("model", "", "")
+	listen := fs.String("listen", "127.0.0.1:47200", "")
 	temperature := fs.Float64("temperature", 0.2, "")
 	only := fs.String("archive", "", "")
 	lang := fs.String("lang", "", "")
@@ -240,6 +240,16 @@ func knowledge(args []string) error {
 		return k.chat(m, *temperature, q)
 	case "mcp":
 		return k.mcp(os.Stdin, os.Stdout)
+	case "serve":
+		var names []string
+		if *model != "" {
+			names = []string{*model}
+		}
+		m, err := chatModel(names)
+		if err != nil {
+			return errors.New("no local model set up; run `gleip setup` and pick 2, or name one: gleip knowledge serve --model qwen3:8b")
+		}
+		return k.serve(*listen, m, *temperature, q)
 	}
 	return fmt.Errorf("unknown command %q; see gleip knowledge --help", cmd)
 }
@@ -768,12 +778,16 @@ func queryPrompt(model, q string) string {
 	return q
 }
 
-func ollamaPost(path string, body any) (*http.Response, error) {
+func ollamaPost(ctx context.Context, path string, body any) (*http.Response, error) {
 	b, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
 	}
-	res, err := http.Post("http://"+ollamaAddr+path, "application/json", bytes.NewReader(b))
+	req, err := http.NewRequestWithContext(ctx, "POST", "http://"+ollamaAddr+path, bytes.NewReader(b))
+	if err != nil {
+		return nil, err
+	}
+	res, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -811,7 +825,7 @@ func embed(model string, texts []string, threads int) ([][]byte, error) {
 	if threads > 0 {
 		body["options"] = map[string]any{"num_thread": threads}
 	}
-	res, err := ollamaPost("/api/embed", body)
+	res, err := ollamaPost(context.Background(), "/api/embed", body)
 	if err != nil {
 		return nil, err
 	}
@@ -865,6 +879,7 @@ type query struct {
 	archives []int64  // empty: all enabled
 	lang     string
 	limit    int
+	base     string // where an article server answers, for links; empty: no links
 }
 
 type hit struct {
@@ -1065,8 +1080,8 @@ func (k *kb) search(q query) ([]hit, string, error) {
 		a := byN[n]
 		h.Archive, h.ArchiveID, h.Language = a.title, a.id, a.language
 		h.Score, h.Similarity = scores[id], similarity[id]
-		if k.base != "" {
-			h.URL = k.base + "/" + a.id[:8] + "/" + (&url.URL{Path: h.Path}).EscapedPath()
+		if q.base != "" {
+			h.URL = q.base + "/" + a.id[:8] + "/" + (&url.URL{Path: h.Path}).EscapedPath()
 			if page, ok := strings.CutPrefix(h.Section, "page "); ok {
 				h.URL += "#page=" + page
 			}
@@ -1127,46 +1142,6 @@ func (k *kb) open(id string) (*zim, archive, error) {
 	return z, a, err
 }
 
-// serveArticles makes source links clickable: it serves the archives' own pages on a random local port
-// for as long as the process runs.
-func (k *kb) serveArticles() error {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return err
-	}
-	k.base = "http://" + ln.Addr().String()
-	go http.Serve(ln, k.articleHandler(ln.Addr().String()))
-	return nil
-}
-
-func (k *kb) articleHandler(host string) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		id, path, ok := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
-		if !ok || r.Host != host { // a foreign Host means another site is probing us through DNS
-			http.NotFound(w, r)
-			return
-		}
-		z, _, err := k.open(id)
-		if err != nil {
-			http.NotFound(w, r)
-			return
-		}
-		defer z.close()
-		e, data, err := z.get(z.content, path)
-		if err != nil {
-			http.NotFound(w, r)
-			return
-		}
-		// Archive pages are untrusted: no scripts, and nothing loaded from or sent to the internet.
-		if e.mime != "application/pdf" { // browsers refuse to show a sandboxed PDF
-			w.Header().Set("Content-Security-Policy", "sandbox allow-popups; default-src "+k.base+" data: 'unsafe-inline'; script-src 'none'; form-action 'none'")
-		}
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Content-Type", e.mime)
-		w.Write(data)
-	})
-}
-
 const chatRules = `You answer questions using numbered passages from the user's offline library.
 
 Rules:
@@ -1186,19 +1161,17 @@ func (k *kb) chat(model string, temperature float64, q query) error {
 	if err := ensureOllama(); err != nil {
 		return err
 	}
-	if err := k.serveArticles(); err != nil {
+	var err error
+	if q.base, err = k.serveArticles(); err != nil {
 		return err
 	}
 	if strings.HasSuffix(model, "cloud") {
 		fmt.Println("WARNING: this is an Ollama cloud model: your questions and passages from your archives are sent to Ollama's servers.")
 	}
 	fmt.Printf("Asking %s about your archives. /sources shows the passages behind the last answer, /bye leaves.\n", model)
-	size, _ := strconv.Atoi(k.setting("chunk", "700"))
-	options := map[string]any{"temperature": temperature, "num_ctx": q.limit*size*3/2 + 4096} // Ollama's default context would cut the passages off
 
 	var history []message
 	var hits []hit
-	var previous string
 	for {
 		fmt.Print("\n> ")
 		question, err := in.ReadString('\n')
@@ -1215,34 +1188,50 @@ func (k *kb) chat(model string, temperature float64, q query) error {
 		if question == "" {
 			continue
 		}
-		q.text = []string{question}
-		if previous != "" {
-			q.text = append(q.text, previous+" "+question) // "how long does it take?" means nothing on its own
-		}
 		var note string
-		if hits, note, err = k.search(q); err != nil {
+		if hits, note, err = k.searchFollowUp(q, question, history); err != nil {
 			return err
 		}
 		fmt.Println(note)
 		if len(hits) == 0 {
-			fmt.Println("Nothing in your archives matches, so there's no answer to give.")
+			fmt.Println(nothingFound)
 			continue
 		}
-		msgs := append([]message{{"system", chatRules}}, history...)
-		// The question goes before and after: small models otherwise lose it behind the passages and answer the last one again.
-		msgs = append(msgs, message{"user", "New question: " + question + "\n\n" + passages(hits) + "\n" + note + "\n\nAnswer this question: " + question})
-		answer, err := generate(context.Background(), model, msgs, options, os.Stdout)
+		answer, err := k.answer(context.Background(), model, temperature, question, history, hits, note, os.Stdout)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "gleip:", err)
 			continue
 		}
 		fmt.Print("\n\n" + sources(answer, hits))
-		start := []rune(answer)
-		previous = question + " " + string(start[:min(len(start), 200)]) // "it" is often something the answer named
-		// Without its [n] marks: the next question's passages are numbered anew, and the model would copy the old ones.
-		history = append(history, message{"user", question}, message{"assistant", citation.ReplaceAllString(answer, "")})
-		history = history[max(0, len(history)-6):] // three exchanges, without their passages
+		history = append(history, message{"user", question}, message{"assistant", answer})
 	}
+}
+
+const nothingFound = "Nothing in your archives matches, so there's no answer to give."
+
+// searchFollowUp searches for the question and, since "how long does it take?" means nothing on its own, also for
+// the question together with the last exchange. "It" is often something the answer named, hence its first lines.
+func (k *kb) searchFollowUp(q query, question string, history []message) ([]hit, string, error) {
+	q.text = []string{question}
+	if n := len(history); n >= 2 {
+		start := []rune(history[n-1].Content)
+		q.text = append(q.text, history[n-2].Content+" "+string(start[:min(len(start), 200)])+" "+question)
+	}
+	return k.search(q)
+}
+
+// answer has the model answer from the passages, streaming to w. history alternates questions and answers.
+func (k *kb) answer(ctx context.Context, model string, temperature float64, question string, history []message, hits []hit, note string, w io.Writer) (string, error) {
+	msgs := []message{{"system", chatRules}}
+	for _, m := range history[max(0, len(history)-6):] { // three exchanges, without their passages
+		// Nor their [n] marks: these passages are numbered anew, and the model would copy the old numbers.
+		msgs = append(msgs, message{m.Role, citation.ReplaceAllString(m.Content, "")})
+	}
+	// The question goes before and after: small models otherwise lose it behind the passages and answer the last one again.
+	msgs = append(msgs, message{"user", "New question: " + question + "\n\n" + passages(hits) + "\n" + note + "\n\nAnswer this question: " + question})
+	size, _ := strconv.Atoi(k.setting("chunk", "700"))
+	options := map[string]any{"temperature": temperature, "num_ctx": len(hits)*size*3/2 + 4096} // Ollama's default context would cut the passages off
+	return generate(ctx, model, msgs, options, w)
 }
 
 func passages(hits []hit) string {
@@ -1255,36 +1244,46 @@ func passages(hits []hit) string {
 
 var citation = regexp.MustCompile(`[\[【](\d+(?:\s*,\s*\d+)*)[^\]】\d]*[\]】]`)
 
-// sources lists what the answer cited. It comes from the search results, never from the model, so a source
-// can't be invented; a citation of a passage that doesn't exist is called out.
-func sources(answer string, hits []hit) string {
-	cited := map[int]bool{}
+// checkCitations returns the passage numbers an answer cites, and a warning if that's none or some don't exist.
+func checkCitations(answer string, passages int) (cited []int, warning string) {
+	cited = []int{}
 	for _, m := range citation.FindAllStringSubmatch(answer, -1) {
 		for _, s := range strings.Split(m[1], ",") {
 			n, _ := strconv.Atoi(strings.TrimSpace(s))
-			cited[n] = true
+			if n < 1 || n > passages {
+				warning = "WARNING: the answer cites passages that don't exist; don't trust those claims."
+			} else if !slices.Contains(cited, n) {
+				cited = append(cited, n)
+			}
 		}
 	}
+	slices.Sort(cited)
+	if len(cited) == 0 && warning == "" {
+		warning = "No sources cited: treat this answer as unsupported by your library."
+	}
+	return cited, warning
+}
+
+// sources lists what the answer cited. It comes from the search results, never from the model, so a source
+// can't be invented.
+func sources(answer string, hits []hit) string {
 	var b strings.Builder
-	for i, h := range hits {
-		if cited[i+1] {
-			fmt.Fprintf(&b, "[%d] %s\n    %s\n", i+1, h.source(), cmp.Or(h.URL, h.Path))
-			delete(cited, i+1)
-		}
-	}
-	out := "Sources\n" + b.String()
-	if b.Len() == 0 {
-		out = "No sources cited: treat this answer as unsupported by your library.\n"
-	}
+	cited, warning := checkCitations(answer, len(hits))
 	if len(cited) > 0 {
-		out += "WARNING: the answer also cites passages that don't exist; don't trust those claims.\n"
+		b.WriteString("Sources\n")
 	}
-	return out
+	for _, n := range cited {
+		fmt.Fprintf(&b, "[%d] %s\n    %s\n", n, hits[n-1].source(), cmp.Or(hits[n-1].URL, hits[n-1].Path))
+	}
+	if warning != "" {
+		b.WriteString(warning + "\n")
+	}
+	return b.String()
 }
 
 // generate streams an Ollama chat reply to w and returns it.
 func generate(ctx context.Context, model string, msgs []message, options map[string]any, w io.Writer) (string, error) {
-	res, err := ollamaPost("/api/chat", map[string]any{"model": model, "messages": msgs, "options": options, "stream": true})
+	res, err := ollamaPost(ctx, "/api/chat", map[string]any{"model": model, "messages": msgs, "options": options, "stream": true})
 	if err != nil {
 		return "", err
 	}

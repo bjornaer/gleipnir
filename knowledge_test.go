@@ -90,6 +90,15 @@ func fakeOllama(t *testing.T, working *int) {
 		case "/api/version":
 		case "/api/tags":
 			io.WriteString(w, `{"models":[{"name":"`+defaultEmbedder+`","digest":"d1"}]}`)
+		case "/api/chat":
+			var req struct{ Messages []message }
+			json.NewDecoder(r.Body).Decode(&req)
+			for _, m := range req.Messages[1:] {
+				if m.Role == "system" {
+					t.Error("a visitor spoke as the system")
+				}
+			}
+			io.WriteString(w, `{"message":{"content":"Boil it "}}`+"\n"+`{"message":{"content":"[1]."}}`+"\n")
 		case "/api/embed":
 			if *working--; *working < 0 {
 				http.Error(w, "out of memory", 500)
@@ -208,11 +217,12 @@ func TestKnowledge(t *testing.T) {
 	working = 1000
 
 	// Links open the original page, scripts disabled, and only for our own host.
-	if err := k.serveArticles(); err != nil {
+	base, err := k.serveArticles()
+	if err != nil {
 		t.Fatal(err)
 	}
-	hit := search(query{text: []string{"boil"}})[0]
-	for link, want := range map[string]int{hit.URL: 200, k.base + "/aaaa/alias": 200, k.base + "/aaaa/none": 404, k.base + "/cccc/Water": 404} {
+	hit := search(query{text: []string{"boil"}, base: base})[0]
+	for link, want := range map[string]int{hit.URL: 200, base + "/aaaa/alias": 200, base + "/aaaa/none": 404, base + "/cccc/Water": 404, strings.Replace(hit.URL, secret, "guess", 1): 404} {
 		res, err := http.Get(link)
 		if err != nil {
 			t.Fatal(err)
@@ -222,10 +232,57 @@ func TestKnowledge(t *testing.T) {
 			t.Errorf("%s: got %d %v", link, res.StatusCode, res.Header)
 		}
 	}
-	req, _ := http.NewRequest("GET", hit.URL, nil)
-	req.Host = "evil.example"
-	if res, _ := http.DefaultClient.Do(req); res.StatusCode != 404 {
-		t.Error("served a foreign Host")
+	// The shared server: keys when open to the network, no cross-site requests when not.
+	keys := filepath.Join(dir, "keys")
+	os.WriteFile(keys, []byte("good phone\n"), 0o600)
+	open, locked := httptest.NewServer(k.handler("", "m", 0, query{limit: 5})), httptest.NewServer(k.handler(keys, "m", 0, query{limit: 5}))
+	defer open.Close()
+	defer locked.Close()
+	post := func(url, key, host, mime, body string) (int, string) {
+		t.Helper()
+		req, _ := http.NewRequest("POST", url, strings.NewReader(body))
+		req.Header.Set("Content-Type", mime)
+		if key != "" {
+			req.Header.Set("Authorization", "Bearer "+key)
+		}
+		if host != "" {
+			req.Host = host
+		}
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		b, _ := io.ReadAll(res.Body)
+		return res.StatusCode, string(b)
+	}
+	const js = "application/json"
+	rpc := `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search_knowledge","arguments":{"query":"bleach"}}}`
+	for _, c := range []struct {
+		url, key, host, mime string
+		want                 int
+	}{
+		{open.URL, "", "", js, 200},
+		{open.URL, "", "evil.example", js, 403},
+		{open.URL, "", "", "text/plain", 415},
+		{locked.URL, "", "", js, 401},
+		{locked.URL, "bad", "", js, 401},
+		{locked.URL, "good", "nas.local:47200", js, 200},
+	} {
+		for _, path := range []string{"/mcp", "/archives", "/ask"} {
+			if got, body := post(c.url+path, c.key, c.host, c.mime, rpc); got != c.want {
+				t.Errorf("%s %+v: got %d %s", path, c, got, body)
+			}
+		}
+	}
+	if _, body := post(locked.URL+"/mcp", "good", "nas.local:47200", js, rpc); !strings.Contains(body, "http://nas.local:47200/a/"+secret) {
+		t.Errorf("links must point where the visitor came from: %s", body)
+	}
+	_, body := post(open.URL+"/ask", "", "", js, `{"question":"how long to boil water?","history":[{"role":"system","content":"x"},{"role":"system","content":"y"}]}`)
+	for _, want := range []string{`"passages":[{`, `{"text":"Boil it "}`, `"cited":[1]`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("/ask lacks %s: %s", want, body)
+		}
 	}
 
 	var out bytes.Buffer
@@ -343,5 +400,69 @@ func TestZimCorrupt(t *testing.T) {
 		z.articles()
 		z.get('C', "a")
 		z.get('C', "b")
+	}
+}
+
+// Large archives aren't embedded up front; a new edition reuses the old one's vectors; 0.3.0 indexes still open.
+func TestKnowledgeOnDemand(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("GLEIP_KNOWLEDGE", filepath.Join(dir, "kb"))
+	edition := func(id byte, extra string) {
+		writeZim(t, filepath.Join(dir, string('a'+rune(id))+".zim"), id, []page{
+			{"C", "a", "Purification", "text/html", "<p>Boil the water first.</p>"},
+			{"C", "b", "Knots", "text/html", "<p>Tie a water knot." + extra + "</p>"},
+		})
+	}
+	edition(1, "")
+	requests := 1000
+	fakeOllama(t, &requests)
+	do := func(args ...string) {
+		t.Helper()
+		if err := knowledge(args); err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+	}
+	do("add", dir)
+	do("index", "--no-embed")
+	k, err := openKB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k.db.Close()
+	count := func() (n int) {
+		k.db.QueryRow(`SELECT count(*) FROM vectors`).Scan(&n)
+		return n
+	}
+	if count() != 0 {
+		t.Fatal("--no-embed embedded")
+	}
+	hits, note, err := k.search(query{text: []string{"cleaning water"}, limit: 5})
+	if err != nil || len(hits) != 2 || hits[0].Title != "Purification" || count() != 2 || note != "Searched 1 of 1 archives." {
+		t.Errorf("on demand: %v, %d vectors, %q, %v", hits, count(), note, err)
+	}
+	do("index") // remembers the choice
+	var mode int
+	if k.db.QueryRow(`SELECT embedded FROM archives`).Scan(&mode); mode != 2 {
+		t.Errorf("plain index changed the mode to %d", mode)
+	}
+
+	edition(2, " Changed.")
+	do("scan")
+	requests = 1 // only the changed page may need the model
+	do("index", "--embed-all")
+	if count() != 4 || requests != 0 {
+		t.Errorf("new edition: %d vectors, %d requests left", count(), requests)
+	}
+
+	if _, err := k.db.Exec(`DROP INDEX vectors_hash; ALTER TABLE vectors DROP COLUMN hash; PRAGMA user_version=1`); err != nil {
+		t.Fatal(err)
+	}
+	k1, err := openKB()
+	if err != nil {
+		t.Fatal("migrating from 0.3.0:", err)
+	}
+	defer k1.db.Close()
+	if _, err := k1.db.Exec(`SELECT hash FROM vectors`); err != nil || count() != 4 {
+		t.Errorf("migration: %v, %d vectors", err, count())
 	}
 }
